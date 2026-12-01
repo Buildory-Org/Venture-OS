@@ -20,7 +20,7 @@ const dateLabel = new Intl.DateTimeFormat("en-IN", { timeZone: "UTC", day: "nume
 const dayLabel = (date: string) => dateLabel.format(new Date(`${date}T00:00:00Z`));
 const isRealDate = (value: string) => /^\d{4}-\d{2}-\d{2}$/.test(value) && new Date(`${value}T00:00:00Z`).toISOString().startsWith(value);
 
-/** Compact form for a venture's working days, holidays, reply and follow-up timing, daily limits, channels and approval mode. */
+/** Compact form for a venture's working days, holidays, reply and follow-up timing, daily limits, open tracking, channels and approval mode. */
 export function SetupSettingsForm({ ventureId, initial, onSaved }: { ventureId: string; initial: SalesSettingsView; onSaved: (saved: SalesSettingsView) => void }) {
   const [days, setDays] = useState<number[]>(initial.workingDays);
   const [followUp, setFollowUp] = useState(String(initial.followUpAfterWorkingDays));
@@ -29,6 +29,7 @@ export function SetupSettingsForm({ ventureId, initial, onSaved }: { ventureId: 
   const [whatsapp, setWhatsapp] = useState(String(initial.dailyCaps.whatsapp));
   const [linkedin, setLinkedin] = useState(String(initial.dailyCaps.linkedin ?? 15));
   const [instagram, setInstagram] = useState(String(initial.dailyCaps.instagram ?? 20));
+  const [trackOpens, setTrackOpens] = useState(initial.trackOpens ?? false);
   const [approval, setApproval] = useState<SalesSettingsView["approvalMode"]>(initial.approvalMode);
   const [channels, setChannels] = useState<SalesSettingsView["allowedChannels"]>(initial.allowedChannels);
   const [holidays, setHolidays] = useState<string[]>(initial.blackoutDates);
@@ -51,7 +52,7 @@ export function SetupSettingsForm({ ventureId, initial, onSaved }: { ventureId: 
     if (Object.values(values).some((value) => !Number.isInteger(value) || value < 0)) { setError("Days, hours and limits are whole numbers."); return; }
     setBusy(true); setError("");
     try {
-      const saved = await putSalesSettings(ventureId, { workingDays: days, blackoutDates: holidays, followUpAfterWorkingDays: values.followUp, replySlaHours: values.sla, dailyCaps: { email: values.emails, whatsapp: values.whatsapp, linkedin: values.linkedin, instagram: values.instagram }, approvalMode: approval, allowedChannels: channels, timezone: zone });
+      const saved = await putSalesSettings(ventureId, { workingDays: days, blackoutDates: holidays, followUpAfterWorkingDays: values.followUp, replySlaHours: values.sla, dailyCaps: { email: values.emails, whatsapp: values.whatsapp, linkedin: values.linkedin, instagram: values.instagram }, approvalMode: approval, allowedChannels: channels, timezone: zone, trackOpens });
       rememberSalesSettings(saved);
       toast({ title: "Settings saved", body: "They apply to every lead in this venture from now on." });
       onSaved(saved);
@@ -71,6 +72,7 @@ export function SetupSettingsForm({ ventureId, initial, onSaved }: { ventureId: 
       <Field label="Instagram replies per person per day"><input type="number" inputMode="numeric" min={0} max={1000} value={instagram} onChange={(event) => setInstagram(event.target.value)} className={inputClass} /></Field>
     </div>
     <p className="-mt-2 text-xs leading-5 text-neutral-500">Messages sent from the app and ones you mark sent count the same. LinkedIn stays low to keep well under LinkedIn&apos;s own weekly invitation limit.</p>
+    <label className="flex cursor-pointer items-start gap-2.5 rounded-xl border border-neutral-200 bg-white p-3 text-[13px] font-semibold leading-5 text-neutral-800"><input type="checkbox" checked={trackOpens} onChange={(event) => setTrackOpens(event.target.checked)} className="mt-0.5 h-4 w-4 shrink-0 accent-[var(--color-primary-700)]" /><span>Open tracking<span className="mt-0.5 block text-xs font-normal leading-5 text-neutral-500">Adds a tiny picture to first emails and follow-ups to see who opened them. Off is safer for a new domain: spam filters count it against you, and some mail apps open every picture by themselves, so opens are a rough guide.</span></span></label>
     <div><span className="mb-1.5 block text-xs font-semibold text-neutral-600">Channels this venture uses</span><div role="group" aria-label="Channels" className="flex flex-wrap gap-1.5">{SALES_CHANNELS.map((channel) => <button key={channel} type="button" aria-pressed={channels.includes(channel)} onClick={() => setChannels(toggle(channels, channel))} className={chip(channels.includes(channel))}>{CHANNEL_LABEL[channel]}</button>)}</div>{channels.includes("instagram") && <p className="mt-1.5 text-xs leading-5 text-neutral-500">Instagram is for answering people who write to the venture&apos;s account first: Instagram doesn&apos;t let apps start a conversation.</p>}</div>
     <div>
       <span id="setup-approval" className="mb-1.5 block text-xs font-semibold text-neutral-600">Who approves messages?</span>

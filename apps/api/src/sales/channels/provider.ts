@@ -23,6 +23,8 @@ export type SendRequest = {
   inReplyTo?: { externalId?: string; threadKey?: string; references?: string[] };
   /** Stable per draft and attempt: providers that support it pass it on so a retried call is not sent twice. */
   idempotencyKey: string;
+  /** Email with open tracking on (opens.ts): the address of the 1-pixel picture its HTML part carries. */
+  trackUrl?: string;
 };
 
 /**

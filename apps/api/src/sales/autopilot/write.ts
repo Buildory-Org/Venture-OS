@@ -80,7 +80,7 @@ const WRITING_RULES = [
   "Never put a web address or an email address in the subject or the body, not even when you quote the signal: when the signal names one (\"mail us at dealers@acme.in\"), say that part in your own words (\"your site asks dealers to write in\"). A message with one is refused.",
   "Exactly one call to action. Keep to the offer's length for email (short: about 80 to 120 words unless its rules say otherwise).",
   "Never invent a person's name, a client, a result or a fact. Leave out the greeting's name when no contact person is known.",
-  "Return the subject (short, no clickbait) and the body (no signature block: the sender's mail adds it).",
+  "Return the subject (short, no clickbait) and the body (no signature block: the app adds the mailbox's signature under it).",
 ].join("\n");
 
 const systemFor = (offer: OfferContext, task: string) => [task, DATA_RULE, WRITING_RULES, "The team's rules for this offer:", rulesText(offer)].join("\n\n");

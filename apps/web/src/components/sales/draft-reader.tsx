@@ -1,7 +1,7 @@
 "use client";
 import { useCallback, useEffect, useId, useRef, useState } from "react";
 import clsx from "clsx";
-import { autopilotStopped, type Activity, type ChannelAccount, type Draft, type Play } from "@venture-studio/contracts";
+import { autopilotStopped, placeholderIn, type Activity, type ChannelAccount, type Draft, type Play } from "@venture-studio/contracts";
 import { ArrowLeft, ArrowUpRight, Check, ChevronDown, CircleAlert, CircleCheck, Clock3, Copy, Edit, Info, Mail, RotateCcw, Send, ShieldCheck, Sparkles, X, type Icon } from "@/components/ui/icons";
 import { SlidingTabs, tabDomId } from "@/components/ui/sliding-tabs";
 import { toast } from "@/components/ui/toast";
@@ -334,12 +334,13 @@ export function DraftReader({ draft, play, settings, editNonce, onChanged, inlin
     if (reason.trim().length < 3) { setError("Say why in a few words, so Claude and the team learn from it."); return; }
     void run("veto", () => vetoDraft(draft.id, { reason: reason.trim() }), (updated) => { setConfirm(null); setReason(""); toast({ title: "Vetoed", body: lead.companyName }); onChanged({ kind: "closed", draft: updated }); refresh(); });
   }
-  function sentThrough(result: SendResult, account: ChannelAccount) {
+  // `account`: the one it went through (undefined when the API picked the mailbox and the answer doesn't name one this person sees).
+  function sentThrough(result: SendResult, account: ChannelAccount | undefined) {
     if (result.outcome === "sent") {
-      toast({ title: `Sent from ${account.label}`, body: result.lead?.followUpDueAt ? `${lead.companyName}. Follow-up due ${when(result.lead.followUpDueAt)}.` : lead.companyName });
+      toast({ title: account ? `Sent from ${account.label}` : "Sent", body: result.lead?.followUpDueAt ? `${lead.companyName}. Follow-up due ${when(result.lead.followUpDueAt)}.` : lead.companyName });
       onChanged({ kind: "sent", draft: result.draft });
     } else {
-      toast({ tone: "info", title: "Couldn't confirm it went out", body: `${account.label} didn't answer in time. Check it, then say what happened.` });
+      toast({ tone: "info", title: "Couldn't confirm it went out", body: `${account?.label ?? "The mailbox"} didn't answer in time. Check it, then say what happened.` });
       onChanged({ kind: "delivery", draft: result.draft });
     }
     refresh();
@@ -392,6 +393,8 @@ export function DraftReader({ draft, play, settings, editNonce, onChanged, inlin
   else if (plan.kind === "whatsapp_locked" || plan.kind === "do_not_contact") main = row(quiet(plan.kind === "do_not_contact" ? "Nothing can be sent to them." : "Nothing can be sent on WhatsApp yet."));
   else if (plan.kind === "held") main = row(quiet("Waiting to hear whether it went out."));
   const recorded = editor && !answered ? recordedLine(plan, plan.kind === "through" ? plan.accounts[0] : undefined) : "";
+  // A placeholder left for a person to fill ("[REEL LINK]"): the API sends nothing while one is there.
+  const placeholder = open && sendChannel ? placeholderIn(draft.subject, draft.body) : undefined;
   const connectMailbox = editor && isEmail && channelsOn && (plan.kind === "hand" || plan.kind === "no_route");
 
   return <div className={clsx("space-y-4", !inline && "p-4 sm:p-5")}>
@@ -418,7 +421,7 @@ export function DraftReader({ draft, play, settings, editNonce, onChanged, inlin
 
     <Notice tone="error" message={error || (stale && !(writer && open && main) ? CHANGED_SINCE : "")} onDismiss={() => { setError(""); setStale(false); }} />
 
-    {draft.status === "sent" && <Callout tone="green" icon={CircleCheck} title="Sent">{draft.sentBy ? `${personName(draft.sentBy)} sent this` : "Sent"}{draft.sentAt ? ` on ${stamp(draft.sentAt)}` : ""}{draft.sentVia && draft.sentVia !== "manual" ? ` from ${sentThroughLabel || "a connected account"}, through the app. Replies arrive in Sales > Inbox.` : ` from their own ${OWN_APP[draft.channel] ?? "phone"}. The app only recorded it: log replies with They replied on the lead.`}{delivery && <span className="mt-1 block"><DeliveryTicks delivery={delivery} /></span>}</Callout>}
+    {draft.status === "sent" && <Callout tone="green" icon={CircleCheck} title="Sent">{draft.sentBy ? `${personName(draft.sentBy)} sent this` : "Sent"}{draft.sentAt ? ` on ${stamp(draft.sentAt)}` : ""}{draft.sentVia && draft.sentVia !== "manual" ? ` from ${sentThroughLabel || "a connected account"}, through the app. Replies arrive in Sales > Inbox.` : ` from their own ${OWN_APP[draft.channel] ?? "phone"}. The app only recorded it: log replies with They replied on the lead.`}{delivery && <span className="mt-1 block"><DeliveryTicks delivery={delivery} /></span>}{draft.opens && <span className="tnum mt-1 block text-[11px] opacity-80">Opened {draft.opens.count}× · last {stamp(draft.opens.last)}</span>}</Callout>}
     {bounced && <Callout tone="red" icon={CircleAlert} title="It bounced">{delivery?.error ? `${delivery.error}. ` : ""}The address didn&apos;t take it. {reopened.length
       ? <>{draft.purpose === "reply" ? "The other reply" : reopened.length === 1 ? `The ${CHANNEL_LABEL[reopened[0]!.channel] ?? "other"} version` : "The other versions"} {reopened.length === 1 ? "is" : "are"} open again: send that instead, or check the email address on the lead.{reopened.length === 1 && <WorkspaceLink href={`/sales/live/review?draft=${encodeURIComponent(reopened[0]!.id)}`} className="mt-2 flex min-h-8 w-fit items-center gap-1.5 font-semibold underline underline-offset-2">Open the {draft.purpose === "reply" ? "other reply" : `${CHANNEL_LABEL[reopened[0]!.channel] ?? "other"} version`}<ArrowUpRight size={13} aria-hidden="true" /></WorkspaceLink>}</>
       : "Check the email address on the lead, or reach them another way."}</Callout>}
@@ -429,6 +432,7 @@ export function DraftReader({ draft, play, settings, editNonce, onChanged, inlin
       {doNotContact && <Callout tone="red" icon={UserX} title="On the do-not-contact list">{lead.companyName} asked not to be contacted, or matched the list. Nothing can be sent or opened for them, on any channel. Discard this draft.</Callout>}
       {whatsappLocked && !doNotContact && <Callout tone="amber" icon={Whatsapp} title="WhatsApp stays locked until they opt in">{lead.companyName} has not said yes to WhatsApp, so this cannot be sent or opened. They opt in when they message us, or say yes on a call or by email, and a person records it on the lead. Until then, start with a call, or an email that ends &ldquo;Prefer WhatsApp?&rdquo;.{editor && <WorkspaceLink href={`/sales/live/calls?call=${encodeURIComponent(lead.id)}`} className="mt-2 inline-flex min-h-8 items-center gap-1.5 font-semibold underline underline-offset-2"><Phone size={14} />Call instead</WorkspaceLink>}</Callout>}
       {answered && <Callout tone="blue" icon={CircleCheck} title="Their message was already answered">{answered.by ? (answered.by === session?.user.id ? "You" : personName(answered.by)) : "Someone"} replied by {CHANNEL_LABEL[answered.channel]?.toLowerCase() ?? answered.channel} on {stamp(answered.at)}. This reply isn&apos;t needed{mayDiscard ? ": discard it under More" : ""}.</Callout>}
+      {placeholder && !doNotContact && <Callout tone="amber" icon={CircleAlert} title="It still has a placeholder">This message still has {placeholder} in it: edit it before it goes. It can&apos;t be sent until then.{editor && !held && plan.kind !== "needs_changes" && <button type="button" onClick={startEdit} className="mt-2 flex min-h-8 items-center gap-1.5 font-semibold underline underline-offset-2"><Edit size={14} aria-hidden="true" />Edit the message</button>}</Callout>}
       {isCallOpener && !doNotContact && <Callout tone="blue" icon={Phone} title="This is a script for a call, not a message">Claude shows it in call mode while you speak to them. There is nothing to send.</Callout>}
       {inFlight && <Callout tone="blue" icon={Clock3} title="Being sent right now">{sentThroughLabel ? `Through ${sentThroughLabel}. ` : ""}Refresh in a moment to see whether it went out.</Callout>}
       {uncertain && <Callout tone="amber" icon={CircleAlert} title="We couldn't confirm it went out">{delivery?.error ? `${delivery.error}. ` : ""}Check {isEmail ? "your Sent folder" : draft.channel === "whatsapp" ? "the venture's WhatsApp" : "the venture's Instagram"}{draft.sentAccountId && sentThroughLabel ? ` (${sentThroughLabel})` : ""}, then say what happened. It can&apos;t be sent again until you do.{editor && <span className="mt-2 block"><DeliveryReconcile draftId={draft.id} onDone={reconciled} /></span>}</Callout>}

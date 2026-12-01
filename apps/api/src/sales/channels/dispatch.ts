@@ -32,6 +32,8 @@ import { localDay } from "../workdays.js";
 import { ACCOUNTS, canUseAccount, chooseSendAccount, missingSecrets, openSecrets, pickSendAccount, type ChannelEnv } from "./accounts.js";
 import { emailMessageId } from "./email/provider.js";
 import { MailboxLimitReached, addressBlocker, claimMailboxSlot, isCold, noteBadAddress, releaseMailboxSlot, type FailureKind } from "./mailbox-guard.js";
+import { openPixelUrl } from "./opens.js";
+import { ceilingOf, pickMailbox } from "./pool.js";
 import { providerFor, type SendOutcome, type SendRequest } from "./provider.js";
 
 /**
@@ -423,9 +425,11 @@ async function prepareSend(ctx: SalesCtx, env: ChannelEnv, claimed: AppDocument,
   const lockDetails = defined({ "sendLock.to": target.to, "sendLock.subject": subject, "sendLock.externalId": externalId, "sendLock.threadKey": threadKey, "sendLock.template": input.template, "delivery.to": shownTo(channel, target.to) });
   const kept = await db.collection("sales_drafts").updateOne({ _id: claimed._id, "sendLock.requestId": input.requestId }, { $set: lockDetails });
   if (!kept.matchedCount) throw new AppError(409, "CONFLICT", CHANGED);
+  // Open tracking, when the venture switched it on: first messages and follow-ups by email only (opens.ts).
+  const trackUrl = channel === "email" && settings.trackOpens === true && isCold(claimed.purpose) ? openPixelUrl(env, String(claimed._id), attempt) : undefined;
   const request: SendRequest = {
     account, secrets: openSecrets(env, account), to: target.to, ...(target.toName ? { toName: target.toName } : {}), ...(subject ? { subject } : {}), body: String(claimed.body ?? ""),
-    ...(input.template ? { template: input.template } : {}), ...(inReplyTo ? { inReplyTo } : {}), idempotencyKey,
+    ...(input.template ? { template: input.template } : {}), ...(inReplyTo ? { inReplyTo } : {}), idempotencyKey, ...(trackUrl ? { trackUrl } : {}),
   };
   return { request, subject, to: target.to, inReplyTo, body: bodyOf(claimed, subject, input.template), externalId, threadKey };
 }
@@ -458,7 +462,11 @@ export async function sendDraftThrough(ctx: SalesCtx, env: ChannelEnv, draft: Ap
   // ...and a first message or a follow-up never goes to an address that bounced or takes no mail (mailbox-guard.ts).
   const blocker = sendBlocker(draft, lead, play, settings) ?? await versionBlocker(ctx, draft) ?? await addressBlocker(ctx, draft, lead);
   if (blocker) throw new AppError(409, "CONFLICT", blocker);
-  const account = await pickSendAccount(ctx, ventureId, channel, input.accountId);
+  // An email goes from the mailbox the person named, else the outreach pool picks one (pool.ts): a lead stays on its first email's
+  // mailbox, an answer goes from the mailbox the lead wrote to, a first message rotates; a replies-only mailbox never sends cold email.
+  const account = channel === "email"
+    ? (await pickMailbox(ctx, { ventureId, leadId: String(lead._id), purpose: draft.purpose, accountId: input.accountId, now: new Date(), cal: calendarOf(settings) }) as { account: AppDocument }).account
+    : await pickSendAccount(ctx, ventureId, channel, input.accountId);
   const accountId = String(account._id);
   if (missingSecrets(env, account).length) throw new AppError(409, "CONFLICT", `${String(account.label)} needs to be reconnected: its saved ${channel === "email" ? "password" : "token"} can't be read. Enter it again in Sales > Channels`);
   const now = new Date();
@@ -507,7 +515,7 @@ export async function sendDraftThrough(ctx: SalesCtx, env: ChannelEnv, draft: Ap
   let releaseMailbox: () => Promise<void> = async () => undefined;
   if (channel === "email" && isCold(draft.purpose)) {
     try {
-      releaseMailbox = await claimMailboxSlot(db, account, { cap: settings.dailyCaps.email, cal: calendarOf(settings), now, enforce: Boolean(input.queueEntry) });
+      releaseMailbox = await claimMailboxSlot(db, account, { cap: ceilingOf(account), cal: calendarOf(settings), now, enforce: Boolean(input.queueEntry) });
     } catch (error) {
       await release();
       await giveBack();

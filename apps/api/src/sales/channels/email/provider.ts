@@ -19,7 +19,7 @@ import type { FailureKind } from "../mailbox-guard.js";
 
 /** "plain" may still sit on an account saved before mail had to be encrypted: it is treated as STARTTLS (required), never as clear text. */
 export type MailServer = { host: string; port: number; security: "ssl" | "starttls" | "plain" };
-export type EmailSettings = { address: string; senderName: string; username: string; smtp: MailServer; imap: MailServer; syncInbox?: boolean; saveToSent?: boolean };
+export type EmailSettings = { address: string; senderName: string; username: string; smtp: MailServer; imap: MailServer; syncInbox?: boolean; saveToSent?: boolean; outreach?: boolean; dailyLimit?: number; signature?: string; dkimSelector?: string };
 /** Which step of an SMTP session failed: before `send` nothing can have gone out. */
 export type SmtpPhase = "connect" | "login" | "send";
 /** Where a connection goes: the checked address, and the server's name for the TLS certificate check (none for an address written as one). */
@@ -269,14 +269,41 @@ export async function smtpSession(settings: EmailSettings, password: string, sig
   }
 }
 
-/** The message as it goes out: from the person's name and address, plain text only (no tracking pixel, no rewritten links). */
-export async function buildMessage(settings: Pick<EmailSettings, "address" | "senderName">, request: Pick<SendRequest, "to" | "toName" | "subject" | "body" | "inReplyTo" | "idempotencyKey">, now = new Date()): Promise<{ raw: Buffer; messageId: string; threadKey: string }> {
+/**
+ * The email's text with the mailbox's signature under it. A sign-off line that only repeats the start of the signature ("Divyansh" over
+ * "Divyansh Dwivedi, Edithood Media") is dropped so the name isn't written twice. No signature: the text as it is.
+ */
+export function withSignature(text: string, signature: string | undefined): string {
+  const sig = (signature ?? "").replace(/\r\n?/g, "\n").trim();
+  if (!sig) return text;
+  // The person already wrote it (or an earlier version added it): not again.
+  const flat = (value: string) => value.replace(/\s+/g, " ").trim().toLowerCase();
+  if (flat(text).endsWith(flat(sig))) return text.replace(/\s+$/, "");
+  const lines = text.replace(/\r\n?/g, "\n").replace(/\s+$/, "").split("\n");
+  const last = (lines.at(-1) ?? "").trim().replace(/[,.!]+$/, "");
+  const first = sig.split("\n")[0]!.trim().toLowerCase();
+  if (last && last.length <= 60 && first.startsWith(last.toLowerCase())) lines.pop();
+  return `${lines.join("\n").replace(/\s+$/, "")}\n\n${sig}`;
+}
+
+const escapeHtml = (text: string) => text.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+/** The plain text as HTML: escaped, its web addresses clickable, its line breaks kept (desktop Outlook ignores CSS white-space). */
+const htmlOf = (text: string) => escapeHtml(text.replace(/\r\n?/g, "\n"))
+  .replace(/https?:\/\/[^\s<]*[^\s<.,;:!?)\]'"]/g, (url) => `<a href="${url}">${url}</a>`)
+  .replace(/\n/g, "<br>\n");
+
+/**
+ * The message as it goes out: from the person's name and address, plain text with the mailbox's signature, links never rewritten. With
+ * open tracking on (`trackUrl`) it also carries an HTML part, the same text, and a 1-pixel picture.
+ */
+export async function buildMessage(settings: Pick<EmailSettings, "address" | "senderName" | "signature">, request: Pick<SendRequest, "to" | "toName" | "subject" | "body" | "inReplyTo" | "idempotencyKey" | "trackUrl">, now = new Date()): Promise<{ raw: Buffer; messageId: string; threadKey: string }> {
   const messageId = emailMessageId(settings.address, request.idempotencyKey);
   const replyTo = request.inReplyTo?.externalId;
   const references = [...new Set([request.inReplyTo?.threadKey, ...(request.inReplyTo?.references ?? []), replyTo].filter((value): value is string => typeof value === "string" && value.length > 0))];
   const composer = new MailComposer({
     from: { name: settings.senderName, address: settings.address }, to: request.toName ? { name: request.toName, address: request.to } : request.to,
-    subject: request.subject ?? "", text: request.body, messageId, date: now, ...(replyTo ? { inReplyTo: replyTo } : {}), ...(references.length ? { references } : {}),
+    subject: request.subject ?? "", text: withSignature(request.body, settings.signature), messageId, date: now, ...(replyTo ? { inReplyTo: replyTo } : {}), ...(references.length ? { references } : {}),
+    ...(request.trackUrl ? { html: `<div style="font-family:Arial,Helvetica,sans-serif;font-size:14px;line-height:1.5">${htmlOf(withSignature(request.body, settings.signature))}</div><img src="${escapeHtml(request.trackUrl)}" width="1" height="1" alt="" style="display:block;width:1px;height:1px;border:0">` } : {}),
     disableFileAccess: true, disableUrlAccess: true,
   });
   const raw = await composer.compile().build();

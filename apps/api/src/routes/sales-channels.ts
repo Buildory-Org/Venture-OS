@@ -12,9 +12,11 @@ import { AppError } from "../errors.js";
 import { overLimit } from "../middleware.js";
 import { canSeeVenture, canWriteIn, forbidClaude, forbidden, isHeadOf, loadVenture } from "../sales/access.js";
 import { ACCOUNTS, SECRET_NAMES, accountJson, canManageAccount, canSeeAccount, isPersonalKind, loadAccount, missingSecrets, newVerifyToken, openSecrets, sealSecret } from "../sales/channels/accounts.js";
-import { clearPause, recordsProblem, senderRecordsFor } from "../sales/channels/mailbox-guard.js";
+import { clearPause, dkimProblem, recordsProblem, senderRecordsFor } from "../sales/channels/mailbox-guard.js";
 import { providerFor } from "../sales/channels/provider.js";
-import { auditSales, salesCtx, type SalesCtx } from "../sales/ctx.js";
+import { auditSales, salesCtx, settingsFor, type SalesCtx } from "../sales/ctx.js";
+import { ceilingOf, coldAllowed, mailboxDays } from "../sales/channels/pool.js";
+import { calendarOf } from "../sales/settings.js";
 import { salesDraftSendRoutes } from "./sales-drafts.js";
 
 const ok = (data: unknown) => ({ ok: true, data });
@@ -23,7 +25,7 @@ const TESTS_PER_MINUTE = 5;
 const TEST_TIMEOUT_MS = 35_000;
 const TEST_ROUTE_LIMIT_MS = 40_000;
 /** Mailboxes one person may connect: each is read every few minutes, so one person can't make the inbox sync slow for everyone. */
-export const MAX_MAILBOXES_PER_PERSON = 5;
+export const MAX_MAILBOXES_PER_PERSON = 10;
 
 /** Each kind's settings and secrets, checked against the account's own kind (a PATCH can't turn a mailbox into a WhatsApp number). */
 const SETTINGS: Record<ChannelKind, z.ZodType> = { email: emailAccountSettingsSchema, whatsapp: whatsappAccountSettingsSchema, instagram: instagramAccountSettingsSchema, linkedin: linkedinAccountSettingsSchema };
@@ -80,7 +82,18 @@ export function salesChannelRoutes(database: Database, config: AppConfig): Route
     const query = channelAccountQuerySchema.parse(req.query);
     if (query.ventureId && !canSeeVenture(ctx.actor, query.ventureId)) { res.json(ok([])); return; }
     const rows = await accounts.find({ workspaceId: ctx.workspaceId, ...(query.kind ? { kind: query.kind } : {}), ...(query.ventureId ? { ventureIds: query.ventureId } : {}) }).sort({ kind: 1, label: 1, _id: 1 }).limit(500).toArray();
-    res.json(ok(rows.filter((account) => canSeeAccount(ctx.actor, account)).map((account) => json(ctx, account))));
+    const visible = rows.filter((account) => canSeeAccount(ctx.actor, account));
+    // Each mailbox's part in the outreach pool today (pool.ts), on the clock of the first venture it serves.
+    const now = new Date();
+    const usage = new Map<string, { cold: boolean; sentToday: number; limitToday: number; ceiling: number }>();
+    for (const account of visible.filter((entry) => entry.kind === "email").slice(0, 50)) {
+      const ventureId = Array.isArray(account.ventureIds) && account.ventureIds.length ? String(account.ventureIds[0]) : undefined;
+      const cal = ventureId ? calendarOf(await settingsFor(ctx, ventureId)) : undefined;
+      if (!cal) continue;
+      const [day] = await mailboxDays(ctx, [account], now, cal);
+      if (day) usage.set(String(account._id), { cold: coldAllowed(account), sentToday: day.sent, limitToday: day.limit, ceiling: ceilingOf(account) });
+    }
+    res.json(ok(visible.map((account) => ({ ...json(ctx, account), ...(usage.has(String(account._id)) ? { pool: usage.get(String(account._id)) } : {}) }))));
   });
 
   // Before the /channels/:id routes: "presets" is not an account id.
@@ -246,6 +259,7 @@ export function salesChannelRoutes(database: Database, config: AppConfig): Route
       if (records && (records.spf !== "unknown" || records.dmarc !== "unknown")) {
         const problem = recordsProblem(account, records);
         result = { ...result, checks: [...result.checks, { name: "Domain records (SPF, DMARC)", ok: !problem, detail: problem ?? "Found: mail servers can tell this domain's mail is really yours" }] };
+        if (records.dkim && records.dkim !== "unknown") result = { ...result, checks: [...result.checks, { name: "DKIM", ok: records.dkim === "ok", detail: records.dkim === "ok" ? "Found: the domain signs its mail" : dkimProblem(account, records)! }] };
       }
     }
     await auditSales(ctx, "sales.channel.test", "channel_account", String(account._id), String((account.ventureIds as string[])[0] ?? ""), { kind, ok: result.ok });

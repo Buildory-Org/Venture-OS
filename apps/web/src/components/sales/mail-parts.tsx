@@ -1,5 +1,5 @@
 "use client";
-import { useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import clsx from "clsx";
 import { Paperclip, Send, X } from "@/components/ui/icons";
 import { toast } from "@/components/ui/toast";
@@ -25,6 +25,8 @@ export function MailFrame({ html, pictures, className }: { html: string; picture
 
 const TRACK = {
   sent: { label: "No reply yet", tone: "bg-neutral-100 text-neutral-600" },
+  /** Sent, no reply, and its tracking picture was loaded (the venture tracks opens). */
+  opened: { label: "Opened", tone: "bg-neutral-100 text-neutral-600" },
   replied: { label: "Replied", tone: "bg-success-surface text-success-text" },
   bounced: { label: "Bounced", tone: "bg-danger-surface text-danger-text" },
   uncertain: { label: "May not have gone", tone: "bg-warning-surface text-warning-text" },
@@ -34,12 +36,13 @@ const TRACK = {
 export function MailChips({ row, onLead }: { row: Pick<MailRow, "lead" | "track">; onLead?: ((leadId: string) => void) | undefined }) {
   const lead = row.track ? { leadId: row.track.leadId, companyName: row.track.companyName } : row.lead;
   if (!lead && !row.track) return null;
+  const track = row.track ? TRACK[row.track.state === "sent" && row.track.openedAt ? "opened" : row.track.state] : null;
   const chip = "inline-flex max-w-full items-center rounded-md px-1.5 py-0.5 text-[11px] font-semibold";
   return <span className="flex min-w-0 flex-wrap items-center gap-1.5">
     {lead && (onLead
       ? <button type="button" onClick={(event) => { event.stopPropagation(); onLead(lead.leadId); }} className={clsx(chip, "truncate bg-primary-50 text-primary-700 hover:bg-primary-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary-600")}>Lead · {lead.companyName}</button>
       : <span className={clsx(chip, "truncate bg-primary-50 text-primary-700")}>Lead · {lead.companyName}</span>)}
-    {row.track && <span className={clsx(chip, TRACK[row.track.state].tone)}>{TRACK[row.track.state].label}</span>}
+    {track && <span className={clsx(chip, track.tone)}>{track.label}</span>}
   </span>;
 }
 
@@ -91,6 +94,14 @@ export function MailCompose({ account, start, onClose, onSent }: { account: Mail
   const [error, setError] = useState("");
   const requestId = useRef(crypto.randomUUID());
   const picker = useRef<HTMLInputElement>(null);
+  const toField = useRef<HTMLInputElement>(null);
+  const textField = useRef<HTMLTextAreaElement>(null);
+  // The window focuses its Close button as it opens; right after, the cursor goes where the writing starts (the text for a reply, the
+  // address for a new message or a forward), so typing never lands on Close (and Enter never closes the window).
+  useEffect(() => {
+    const timer = window.setTimeout(() => (start.mode === "reply" || start.mode === "reply_all" ? textField.current : toField.current)?.focus(), 60);
+    return () => window.clearTimeout(timer);
+  }, [start.mode]);
   const total = files.reduce((sum, file) => sum + file.size, 0);
   const dirty = Boolean(body.trim() || files.length || (start.mode === "new" && (to.trim() || subject.trim())));
   const original = start.source?.message;
@@ -138,11 +149,15 @@ export function MailCompose({ account, start, onClose, onSent }: { account: Mail
 
   return <DetailDrawer layout="dialog" wide title={TITLES[start.mode]} subtitle={original ? original.subject || "(no subject)" : undefined} dirty={dirty} onClose={onClose} footer={footer}>
     <div className="grid gap-3">
-      <Field label="To"><input autoFocus={start.mode === "new" || start.mode === "forward"} className={inputClass} value={to} onChange={(event) => setTo(event.target.value)} placeholder="name@company.com" autoComplete="off" inputMode="email" /></Field>
+      <Field label="To"><input ref={toField} className={inputClass} value={to} onChange={(event) => setTo(event.target.value)} placeholder="name@company.com" autoComplete="off" inputMode="email" /></Field>
       {showCc ? <Field label="Cc"><input className={inputClass} value={cc} onChange={(event) => setCc(event.target.value)} autoComplete="off" inputMode="email" /></Field>
         : <button type="button" onClick={() => setShowCc(true)} className="justify-self-start text-xs font-semibold text-primary-700 hover:underline">Add Cc</button>}
       <Field label="Subject"><input className={inputClass} value={subject} onChange={(event) => setSubject(event.target.value)} maxLength={300} /></Field>
-      <Field label="Message"><textarea autoFocus={start.mode === "reply" || start.mode === "reply_all"} className={clsx(inputClass, "min-h-[220px] resize-y leading-6")} value={body} onChange={(event) => setBody(event.target.value)} maxLength={50_000} /></Field>
+      <Field label="Message"><textarea ref={textField} className={clsx(inputClass, "min-h-[220px] resize-y leading-6")} value={body} onChange={(event) => setBody(event.target.value)} maxLength={50_000} /></Field>
+      {account.signature?.trim() && <div className="text-xs leading-5 text-neutral-500">
+        <p>Your signature is added under the message:</p>
+        <p className="mt-1 whitespace-pre-wrap rounded-xl bg-neutral-50 px-3 py-2 text-neutral-500 [overflow-wrap:anywhere]">{account.signature}</p>
+      </div>}
       {original && <p className="text-xs leading-5 text-neutral-500">{start.mode === "forward" ? "The message and its attachments go under your text." : "The message you answer is quoted under your text."} Sent as plain text, with no tracking.</p>}
       {files.length > 0 && <ul className="grid gap-1.5">{files.map((file, index) => <li key={`${file.name}-${index}`} className="flex items-center gap-2 rounded-xl bg-neutral-50 px-3 py-2 text-sm">
         <Paperclip size={14} aria-hidden="true" className="shrink-0 text-neutral-400" /><span className="min-w-0 flex-1 truncate">{file.name}</span><span className="tnum text-xs text-neutral-500">{sizeLabel(file.size)}</span>

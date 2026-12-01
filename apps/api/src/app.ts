@@ -25,6 +25,7 @@ import { salesSearchKeyRoutes } from "./routes/sales-search-keys.js";
 import { salesIoRoutes } from "./routes/sales-io.js";
 import { salesChannelRoutes } from "./routes/sales-channels.js";
 import { salesMailRoutes } from "./routes/sales-mail.js";
+import { PIXEL, readOpenToken, recordOpen } from "./sales/channels/opens.js";
 import { salesInboundRoutes } from "./routes/sales-inbound.js";
 import { salesAutopilotRoutes } from "./routes/sales-autopilot.js";
 import { salesWebhookRoutes } from "./routes/sales-webhooks.js";
@@ -73,6 +74,15 @@ export function createApp(database: Database, config: AppConfig, auth: Auth, sto
   // Calendar apps read the private calendar link without signing in: the secret in its address is the key.
   app.use("/v1/calendar/feed", rateLimit(database.db, 600, 60_000, "calendar-feed-ip"));
   app.use("/v1", publicCalendarFeedRoutes(database, config));
+  // The open-tracking picture in emails (sales/channels/opens.ts): no session, the signed address is the key; always the picture back.
+  app.get("/v1/o/:token", rateLimit(database.db, 600, 60_000, "open-ip"), (req, res) => {
+    const found = readOpenToken(config, String(req.params.token));
+    if (found) void recordOpen(database.db, found.draftId).catch(() => undefined);
+    res.setHeader("content-type", "image/gif");
+    res.setHeader("cache-control", "no-store, no-cache, must-revalidate, private");
+    res.setHeader("x-content-type-options", "nosniff");
+    res.end(PIXEL);
+  });
   const readLimit = rateLimit(database.db, 300, 60_000, "actor-read");
   const writeLimit = rateLimit(database.db, 120, 60_000, "actor-write");
   app.use("/v1", requireActor(resolveActor, rateLimit(database.db, 60, 60_000, "anonymous-ip")));

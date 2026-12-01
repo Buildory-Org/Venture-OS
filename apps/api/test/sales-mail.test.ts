@@ -365,6 +365,20 @@ test("Mail sends new mail, replies and forwards from the owner's mailbox, once p
       assert.equal((await track()).state, "replied");
       await db.collection("sales_activities").updateOne({ _id: fromSales._id }, { $set: { "message.delivery": { state: "bounced", at: new Date() } } });
       assert.equal((await track()).state, "bounced");
+
+      // An answer is only an answer to the people in the conversation: a lead put on a reply to someone else's message is outreach
+      // (counted on the mailbox's day, and the main domain's replies-only mailbox can't do it).
+      const counted = async () => (await db.collection("sales_mailbox_days").find({ accountId: account.id }).toArray()).reduce((sum, row) => sum + Number(row.count ?? 0), 0);
+      const before = await counted();
+      const shah = await newLead("Shah Fabrics", "buy@shahfabrics.example");
+      await ok(201, "POST", `/sales/mail/${account.id}/send`, "member", { mode: "reply", source: { folder: "INBOX", uid: quoted.uid }, to: ["buy@shahfabrics.example"], subject: "Re: Quote", body: "Our quote, as promised.", requestId: "req-mail-0010" });
+      assert.equal(await counted(), before + 1);
+      assert.equal((await ok(200, "GET", `/sales/leads/${shah.id}`, "member")).lead.stage, "contacted");
+      await ok(200, "PATCH", `/sales/channels/${account.id}`, "member", { settings: { ...settings, outreach: false } });
+      const repliesOnly = await call("POST", `/sales/mail/${account.id}/send`, "member", { mode: "reply_all", source: { folder: "INBOX", uid: quoted.uid }, to: ["ravi@other.example", "hello@amarplastics.example"], subject: "Re: Quote", body: "Adding Amar.", requestId: "req-mail-0011" });
+      assert.equal(repliesOnly.status, 409);
+      assert.match(repliesOnly.body.error.message, /is set to replies only, and hello@amarplastics\.example is a lead/);
+      await ok(201, "POST", `/sales/mail/${account.id}/send`, "member", { mode: "reply", source: { folder: "INBOX", uid: quoted.uid }, to: ["ravi@other.example"], subject: "Re: Quote", body: "Thanks Ravi.", requestId: "req-mail-0012" });
     }, "mail-send");
   } finally {
     restoreProvider();

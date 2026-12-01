@@ -146,7 +146,7 @@ Files: `apps/api/src/sales/channels/email/*`.
 - **Test**: SMTP `verify()` and an IMAP login + `INBOX` status, in parallel, 35 s (40 s at most). Nothing is sent.
 - **Server addresses**: the host name is resolved first and refused when it points at a private or reserved address; the connection goes to
   the checked address with the name kept for TLS. Server text is shown only for 4xx/5xx answers to MAIL FROM, RCPT TO or DATA; every
-  connection problem reads "Couldn't reach <host> on port <port>". At most 5 mailboxes per person.
+  connection problem reads "Couldn't reach <host> on port <port>". At most 10 mailboxes per person (section 3b).
 - **Inbox sync** (imapflow, `createMailSync` started from `server.ts` like the finder; `SALES_MAIL_SYNC=on`, never under tests): every 3
   minutes, for each enabled email account with `syncInbox`, take a lease on the account (`mailSync.leaseUntil`), open `INBOX` read-only (never
   set flags, never delete, never move), fetch messages with UID > `lastUid` (on first sync: only mail from the connection time onwards; when
@@ -215,6 +215,63 @@ text), `GET :accountId/messages/:uid?folder` (one message; opening it sets `\See
   noted comes back as a sentence; the message was still sent.
 - **What Sales sent.** Rows whose Message-ID is one the app sent (the activity's `message.externalId`) carry `track`: no reply yet,
   replied (an inbound activity on the lead after it), bounced or unclear. Rows from or to one lead's address carry `lead`.
+
+## 3b. The outreach pool: several mailboxes, rotated
+
+Files: `apps/api/src/sales/channels/pool.ts` (the pick), `send-queue.ts` and `dispatch.ts` (where it is used), `mailbox-guard.ts`.
+
+Cold email (first messages and the follow-up) goes from separate outreach domains so the main domain's mailbox never carries it. A person
+connects several mailboxes for a venture (10 at most per person) and the sends rotate across them.
+
+- **Settings per mailbox** (`emailAccountSettingsSchema`): `outreach` (default on: "Cold email from this mailbox"; off for the main
+  domain's mailbox, which then only answers people who wrote), `dailyLimit` (default 25: the most cold emails a day once warmed up; the
+  warm-up climbs to it, 5 a day at first and 5 more every 5 sending days), `signature` (plain text, added under every email sent from it,
+  the Mail page's too: providers add their webmail signature only in their webmail), `dkimSelector` (optional, see the domain check).
+- **Which mailbox** (`pickMailbox`), when nobody names one:
+  1. An answer to someone who wrote goes from the mailbox they wrote to (any mailbox, replies-only included).
+  2. A lead's follow-up and any later cold email go from the mailbox its first email went from, while that mailbox is still in the pool. The
+     queue waits for it (only that email waits: the sender's others go on from the other mailboxes).
+  3. Otherwise the pool's mailbox with the most room left today goes (then the one whose turn came first, then by name). The queue skips a
+     paused mailbox (bounces, the mail server's push-back, a refused password), a full one, one whose saved password can't be read, and,
+     for an automatic send, one whose domain lacks SPF or DMARC; it waits for a mailbox's turn (4 to 10 minutes after its last email). A
+     person's own "Send now" goes at once from the best open mailbox.
+- **Named mailbox:** a person may still choose one ("Send from"). A replies-only mailbox is refused for a first message or follow-up, in
+  words, and the Mail page refuses a new message, a forward, or a reply that adds a lead who wasn't in the conversation, from it. A queued
+  email that names its mailbox waits for that mailbox (paused, full, its turn, its records) like a lead's own mailbox does.
+- **Spacing:** each mailbox keeps the whole gap between its emails; the sender's emails are queued, and go, the gap divided by the number
+  of mailboxes in the pool apart (at least a minute), so three mailboxes send about three times as much with the same spacing per mailbox.
+- **When a mailbox fails:** a pause on one mailbox (a refused password, "slow down", a block) never holds the sender's queue while the pool
+  has others: a rotated email goes from another one a minute later, and an email that keeps that mailbox (the lead's own, or one a person
+  named) waits for the pause alone. A rotated email that fails for another reason (the server unreachable, the sender refused) rests its
+  mailbox for 30 minutes (`FAILED_MAILBOX_REST_MS`) and tries again a minute later from another; it still has three tries in all.
+- **Limits:** each mailbox's day (warm-up up to its ceiling) is counted in `sales_mailbox_days`; the venture's daily limit per person
+  (`dailyCaps.email`) still caps the total, so a venture with a large pool raises it in Sales settings (the Channels page says when the pool
+  could send more than it).
+- **Channels** shows each mailbox's part (`pool`: cold or replies only, sent today, today's limit, its ceiling) and, with two or more cold
+  mailboxes, the pool's line ("Outreach pool: 3 mailboxes · up to 15 cold emails today, rotating"). The autopilot's card stops automatic
+  sending only when no mailbox of the pool can send; one paused mailbox is a note.
+- **Domain check:** SPF and DMARC as before (automatic sends wait without them), and DKIM: the mailbox's own selector, then the common ones
+  (Hostinger's `hostingermail-a`/`-b`, Google, Microsoft, Titan, Zoho, …). DKIM missing is a note on the mailbox and in its Test, never a
+  hold (the provider may use a name the check doesn't know).
+- **Placeholders:** a message that still has a placeholder for a person to fill (`[REEL LINK]`, `[Your Name]`, `[Company]`, `{{company}}`:
+  `placeholderIn` in the contracts) is never sent: `sendBlocker` refuses it for the send, the queue and the autopilot, Mail refuses it, and
+  Review says so above the send buttons. A bracket counts when it names something to fill in (a name, a link, a company, "insert",
+  "your" …) or is all capital words; a mail system's tag ("Re: [EXTERNAL] …", "[ACME-42]"), a reference ("[PO 4567]") and a Markdown
+  link's text don't, and a subject's leading "Re:", "Fwd:" and tags aren't looked at.
+
+## 3c. Open tracking (off by default)
+
+Files: `apps/api/src/sales/channels/opens.ts`, `email/provider.ts` (`buildMessage`), the route `GET /v1/o/:token` in `app.ts`.
+
+A venture head may switch on `trackOpens` in Sales settings. Then a first message or follow-up by email goes with an HTML part (the same
+text, its line breaks as `<br>` and its web addresses as links, since desktop Outlook ignores CSS white-space) and a 1-pixel picture at `<APP_ORIGIN>/v1/o/<draft>.<attempt>.<signature>.gif`; the signature is an HMAC under the server secret, so
+nobody can count opens for another draft. The route needs no session, answers every request with the picture (no-store), is rate-limited
+per address, and records `opens {first, last, count}` on the sent draft, except in its first 20 seconds (a filter's fetch, not a person's)
+and within a minute of the last counted one (a reload). Its address is hidden in the request log.
+Replies and the Mail page never carry it. The draft reader shows "Opened N× · last …" and Mail's Sent shows "Opened".
+
+It is off by default for good reasons, said where it is switched on: the HTML part and the picture count against a new domain, and some
+mail apps load every picture by themselves (Apple Mail's privacy protection, company filters), so an open is a rough sign, never proof.
 
 ## 4. WhatsApp (Meta WhatsApp Business Cloud API)
 

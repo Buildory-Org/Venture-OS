@@ -10,14 +10,19 @@ import { errorCode, listWhatsappTemplates, reconcileDraftDelivery, sendDraftThro
 import type { ReviewDraft } from "@/lib/sales-api";
 import { kickerClass } from "./draft-shared";
 import { CHANNEL_LABELS as CHANNEL_LABEL } from "./sales-ui";
-import { accountLine, statusOf } from "./channel-model";
+import { accountLine, emailSettingsOf, statusOf } from "./channel-model";
 import { sendFromLabel } from "./draft-plan";
 import { labelClass } from "./channel-form-parts";
 
 // Sending a ready draft through a connected account, from the draft reader (docs/sales-channels.md section 2): pick the account (the
 // venture's default first), confirm, send. WhatsApp outside the 24-hour window sends an approved template instead, with its values filled in.
+// An email with two or more mailboxes to choose from goes from the "best mailbox" unless the person picks one: the API then picks it (for
+// a first message or follow-up the next one in the outreach pool, a follow-up staying on the first email's mailbox; for a reply the
+// mailbox the lead wrote to).
 
 const DAY_MS = 24 * 60 * 60_000;
+/** The "Send from" choice that sends without an account, so the API picks the mailbox. */
+const BEST = "best";
 
 /**
  * Whether the lead wrote to us on this channel in the last 24 hours (WhatsApp and Instagram only allow free text then): "open", "closed",
@@ -57,10 +62,15 @@ const fill = (body: string, slots: readonly string[], values: readonly string[])
  */
 export function SendBox({ draft, accounts, recipient, window, names, lastFailure, more, startOpen = false, onResult, onFailed, onStale }: {
   draft: ReviewDraft; accounts: ChannelAccount[]; recipient: string | undefined; window: "open" | "closed" | "unknown"; names: { contact: string; company: string }; lastFailure?: string | undefined;
-  more?: React.ReactNode; startOpen?: boolean; onResult: (result: SendResult, account: ChannelAccount) => void; onFailed: () => void; onStale: () => void;
+  more?: React.ReactNode; startOpen?: boolean; onResult: (result: SendResult, account: ChannelAccount | undefined) => void; onFailed: () => void; onStale: () => void;
 }) {
-  const [accountId, setAccountId] = useState(accounts[0]?.id ?? "");
-  const account = accounts.find((item) => item.id === accountId) ?? accounts[0];
+  // Cold email (a first message or a follow-up) never goes from a replies-only mailbox; a reply may go from any of them.
+  const cold = draft.purpose === "first_touch" || draft.purpose === "follow_up";
+  const offerBest = draft.channel === "email" && accounts.length > 1 && (cold || draft.purpose === "reply");
+  const repliesOnly = (item: ChannelAccount) => cold && emailSettingsOf(item)?.outreach === false;
+  const [accountId, setAccountId] = useState(() => offerBest ? BEST : accounts[0]?.id ?? "");
+  const best = offerBest && accountId === BEST;
+  const account = best ? undefined : accounts.find((item) => item.id === accountId) ?? accounts[0];
   const whatsapp = draft.channel === "whatsapp";
   const [stage, setStage] = useState<"idle" | "confirm" | "template">(() => !startOpen || lastFailure ? "idle" : whatsapp && window === "closed" ? "template" : "confirm");
   const [templateNote, setTemplateNote] = useState(() => startOpen && whatsapp && window === "closed" ? "They haven't written on WhatsApp in the last 24 hours, so WhatsApp only allows an approved template." : "");
@@ -84,14 +94,15 @@ export function SendBox({ draft, accounts, recipient, window, names, lastFailure
     else setStage("confirm");
   }
   async function send(template?: { name: string; language: string; variables: string[] }) {
-    if (!account) return;
+    if (!account && !best) return;
     if (!requestId.current) requestId.current = crypto.randomUUID();
     setBusy(true); setError(""); setFailure("");
     try {
-      const result = await sendDraftThrough(draft.id, { accountId: account.id, requestId: requestId.current, expectedUpdatedAt: draft.updatedAt, ...(template ? { template } : {}) });
+      const result = await sendDraftThrough(draft.id, { ...(account ? { accountId: account.id } : {}), requestId: requestId.current, expectedUpdatedAt: draft.updatedAt, ...(template ? { template } : {}) });
       requestId.current = "";
       setStage("idle");
-      onResult(result, account);
+      // The best mailbox: the draft says which one the API picked.
+      onResult(result, accounts.find((item) => item.id === result.draft.sentAccountId) ?? account);
     } catch (cause) {
       const code = errorCode(cause);
       const message = describeError(cause, "It could not be sent. Try again.");
@@ -104,22 +115,27 @@ export function SendBox({ draft, accounts, recipient, window, names, lastFailure
     } finally { setBusy(false); }
   }
 
-  if (!account) return null;
+  if (!account && !best) return null;
+  const sendLabel = best ? "Send from the best mailbox" : sendFromLabel(draft.channel, account);
+  const fromWords = best ? (cold ? "the best of your mailboxes" : "the mailbox they wrote to") : account ? (draft.channel === "email" ? accountLine(account) : account.label) : "";
   return <div ref={box} className="scroll-mt-4 space-y-3">
-    {accounts.length > 1 && stage === "idle" && <div className="max-w-md"><label htmlFor={`send-from-${draft.id}`} className={labelClass}>Send from</label><Select id={`send-from-${draft.id}`} className={clsx(inputClass, "!min-h-10")} value={account.id} onChange={(event) => { setAccountId(event.target.value); setStage("idle"); requestId.current = ""; }}>{accounts.map((item) => <option key={item.id} value={item.id}>{item.label} · {accountLine(item)}{item.defaultFor.includes(draft.ventureId) ? " (default)" : ""}</option>)}</Select></div>}
-    {status && account.status !== "connected" && <p className="flex flex-wrap items-center gap-2 text-xs text-neutral-600"><Badge tone={status.tone}>{status.text}</Badge>{account.status === "needs_attention" ? "It failed its last check. Sending may not work until it is fixed in Channels." : "Not tested yet. It may not work until it is tested in Channels."}</p>}
+    {accounts.length > 1 && stage === "idle" && <div className="max-w-md"><label htmlFor={`send-from-${draft.id}`} className={labelClass}>Send from</label><Select id={`send-from-${draft.id}`} className={clsx(inputClass, "!min-h-10")} value={account?.id ?? BEST} onChange={(event) => { setAccountId(event.target.value); setStage("idle"); requestId.current = ""; }}>
+      {offerBest && <option value={BEST}>{cold ? "Best mailbox (rotates)" : "Best mailbox (the one they wrote to)"}</option>}
+      {accounts.map((item) => <option key={item.id} value={item.id} disabled={repliesOnly(item)}>{item.label} · {accountLine(item)}{item.defaultFor.includes(draft.ventureId) ? " (default)" : ""}{repliesOnly(item) ? " (replies only)" : ""}</option>)}
+    </Select></div>}
+    {account && status && account.status !== "connected" && <p className="flex flex-wrap items-center gap-2 text-xs text-neutral-600"><Badge tone={status.tone}>{status.text}</Badge>{account.status === "needs_attention" ? "It failed its last check. Sending may not work until it is fixed in Channels." : "Not tested yet. It may not work until it is tested in Channels."}</p>}
     {stage === "idle" && <div className="flex items-center gap-2">
-      <button type="button" onClick={start} title={`${account.label} · ${accountLine(account)}`} className={clsx(primaryClass, "!min-h-11 min-w-0 flex-1 py-2 sm:flex-initial")}><Send size={16} aria-hidden="true" className="shrink-0" /><span className="min-w-0 text-center leading-5 [overflow-wrap:anywhere]">{sendFromLabel(draft.channel, account)}</span></button>
+      <button type="button" onClick={start} title={account ? `${account.label} · ${accountLine(account)}` : undefined} className={clsx(primaryClass, "!min-h-11 min-w-0 flex-1 py-2 sm:flex-initial")}><Send size={16} aria-hidden="true" className="shrink-0" /><span className="min-w-0 text-center leading-5 [overflow-wrap:anywhere]">{sendLabel}</span></button>
       {more}
     </div>}
     {stage === "idle" && needsTemplate && <p className="text-xs leading-5 text-neutral-600">They haven&apos;t written on WhatsApp in the last 24 hours, so WhatsApp only takes an approved template: you pick one next, and it goes instead of this text.</p>}
 
     {stage === "confirm" && <div role="alertdialog" aria-label="Confirm sending" className="vso-fade-enter rounded-2xl border border-primary-200 bg-primary-50 p-3.5 sm:p-4">
-      <p className="text-sm font-bold text-neutral-900 [overflow-wrap:anywhere]">Send this {channelWord} to {recipient || "them"} from {draft.channel === "email" ? accountLine(account) : account.label}?</p>
-      <p className="mt-1 text-xs leading-5 text-neutral-600">It goes out now, exactly as written. {draft.channel === "email" ? "Replies come back to your inbox and to the Inbox here." : "Their replies come back to the Inbox here."}</p>
+      <p className="text-sm font-bold text-neutral-900 [overflow-wrap:anywhere]">Send this {channelWord} to {recipient || "them"} from {fromWords}?</p>
+      <p className="mt-1 text-xs leading-5 text-neutral-600">{best && cold ? "The app picks the mailbox: the next one in turn with room today (a follow-up goes from the mailbox the first email went from). " : ""}It goes out now, exactly as written. {draft.channel === "email" ? "Replies come back to your inbox and to the Inbox here." : "Their replies come back to the Inbox here."}</p>
       <div className="mt-3 flex flex-wrap gap-2"><button type="button" onClick={() => void send()} disabled={busy} className={clsx(primaryClass, "max-sm:flex-1")}><ActionLabel busy={busy} busyText="Sending…" idle={<><Send size={16} aria-hidden="true" />Send now</>} /></button><button type="button" onClick={() => { setStage("idle"); setError(""); }} disabled={busy} className={clsx(secondaryClass, "max-sm:flex-1")}>Not yet</button></div>
     </div>}
-    {stage === "template" && <TemplatePicker account={account} note={templateNote} names={names} busy={busy} onSend={(template) => void send(template)} onCancel={() => { setStage("idle"); setError(""); }} />}
+    {stage === "template" && account && <TemplatePicker account={account} note={templateNote} names={names} busy={busy} onSend={(template) => void send(template)} onCancel={() => { setStage("idle"); setError(""); }} />}
 
     {failure && <p role="alert" className="flex items-start gap-2 rounded-xl bg-danger-surface p-3 text-xs font-semibold leading-5 text-danger-text"><CircleAlert size={14} aria-hidden="true" className="mt-0.5 shrink-0" /><span className="min-w-0 [overflow-wrap:anywhere]">It didn&apos;t send: {sentence(failure)} Nothing went out. Fix it and send again, or send it yourself (More, I sent it myself).</span></p>}
     <Notice tone="error" message={error} onDismiss={() => setError("")} />

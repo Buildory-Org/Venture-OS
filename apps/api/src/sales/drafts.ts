@@ -1,7 +1,7 @@
 // Draft state machine: draft -> in_review -> ready | needs_changes; edits return to in_review; sent, vetoed and discarded end it.
 // Written by Claude or a person, reviewed in a separate pass, sent by a person (docs/sales-dealflow.md sections 1 and 5). One exception: a
 // reply a person writes in the app is ready at once, approved by them (`isOwnReply`), and their edits keep it ready.
-import { OPEN_DRAFT_STATUSES, PRE_CONTACT_STAGES } from "@venture-studio/contracts";
+import { OPEN_DRAFT_STATUSES, PRE_CONTACT_STAGES, placeholderIn } from "@venture-studio/contracts";
 import type { AppDocument } from "../db.js";
 import { AppError } from "../errors.js";
 import type { Via } from "./access.js";
@@ -103,6 +103,9 @@ export function sendBlocker(draft: AppDocument, lead: AppDocument, play: AppDocu
   if (draft.status === "sent") return "This draft was already marked sent";
   if (draft.status !== "ready") return "Only a ready draft (one that passed review, or a person's own reply) can be marked sent";
   if (draft.channel === "call_opener") return "A call opener is a script for call mode: it cannot be marked sent";
+  // A placeholder left for a person to fill ("[REEL LINK]") never goes out, by the app or by hand.
+  const left = placeholderIn(typeof draft.subject === "string" ? draft.subject : undefined, typeof draft.body === "string" ? draft.body : undefined);
+  if (left) return `This message still has ${left} in it: replace it before it goes`;
   if (lead.doNotContact) return "This lead is on the do-not-contact list";
   if (draft.channel === "whatsapp" && !lead.whatsappOptIn) return "No WhatsApp message goes out before the lead opts in (they message first, or say yes on a call or by email)";
   if (settings && !settings.allowedChannels.includes(channelOf(draft) as never)) return `This venture does not use ${channelOf(draft)} for outreach (see its sales settings)`;

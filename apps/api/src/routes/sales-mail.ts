@@ -2,7 +2,7 @@ import { Router, type Response } from "express";
 import { pipeline } from "node:stream/promises";
 import type { z } from "zod";
 import {
-  MAIL_ATTACHMENT_LIMIT_BYTES, MAIL_PART_PATTERN, activityInputSchema, idSchema, mailFlagInputSchema, mailFolderQuerySchema, mailListQuerySchema, mailMoveInputSchema, mailSendInputSchema,
+  MAIL_ATTACHMENT_LIMIT_BYTES, MAIL_PART_PATTERN, activityInputSchema, placeholderIn, idSchema, mailFlagInputSchema, mailFolderQuerySchema, mailListQuerySchema, mailMoveInputSchema, mailSendInputSchema,
   type MailAccount, type MailMessage, type MailRow, type MailSendResult,
 } from "@venture-studio/contracts";
 import type { ParsedMail } from "mailparser";
@@ -16,7 +16,8 @@ import {
   MAILBOX_DOWNLOAD_MS, addFlag, addressList, cleanHtml, composeMail, downloadPart, forwardBlock, forwardedFiles, idsIn, listFolders, listMessages, moveMessage, readMessage,
   replyQuote, sendKey, sendRaw, setFlags, textOf, withMailbox, type OutgoingFile,
 } from "../sales/channels/email/mailbox.js";
-import { saveToSent, settingsOf, smtpFailure, SmtpStepError } from "../sales/channels/email/provider.js";
+import { saveToSent, settingsOf, smtpFailure, SmtpStepError, withSignature } from "../sales/channels/email/provider.js";
+import { ceilingOf, coldAllowed } from "../sales/channels/pool.js";
 import { BAD_ADDRESSES, claimMailboxSlot } from "../sales/channels/mailbox-guard.js";
 import { auditSales, salesCtx, settingsFor, type SalesCtx } from "../sales/ctx.js";
 import { applyActivity, claimSendSlot, loadLead, markHandled, requireLeadEditor, suppressedBy } from "../sales/leads.js";
@@ -90,6 +91,9 @@ export function salesMailRoutes(database: Database, config: AppConfig): Router {
     const ids = rows.map((row) => row.messageId).filter((id): id is string => Boolean(id));
     const sent = ids.length && ventureIds.length ? await db.collection("sales_activities").find({ workspaceId: ctx.workspaceId, direction: "out", ventureId: { $in: ventureIds }, "message.accountId": String(account._id), "message.externalId": { $in: ids } }, { projection: { leadId: 1, draftId: 1, at: 1, "message.externalId": 1, "message.delivery": 1 }, limit: 200 }).toArray() : [];
     const sentLeadIds = [...new Set(sent.map((activity) => String(activity.leadId)))];
+    // Opens of the emails that carried the tracking picture (opens.ts).
+    const draftIds = [...new Set(sent.map((activity) => activity.draftId).filter((id): id is string => typeof id === "string"))];
+    const opened = new Map((draftIds.length ? await db.collection("sales_drafts").find({ workspaceId: ctx.workspaceId, _id: { $in: draftIds }, "opens.count": { $gt: 0 } }, { projection: { opens: 1 } }).toArray() : []).map((draft) => [String(draft._id), draft.opens as { first: Date; count: number }]));
     const [sentLeads, replies] = sentLeadIds.length ? await Promise.all([
       db.collection("opportunities").find({ workspaceId: ctx.workspaceId, _id: { $in: sentLeadIds } }, { projection: { companyName: 1, ventureId: 1 } }).toArray(),
       db.collection("sales_activities").find({ workspaceId: ctx.workspaceId, direction: "in", leadId: { $in: sentLeadIds } }, { projection: { leadId: 1, at: 1 }, sort: { at: 1 }, limit: 2_000 }).toArray(),
@@ -107,6 +111,7 @@ export function salesMailRoutes(database: Database, config: AppConfig): Router {
           ...(activity.draftId ? { draftId: String(activity.draftId) } : {}), leadId: String(activity.leadId), companyName: String(sentLead.companyName ?? ""),
           state: state === "bounced" ? "bounced" : state === "uncertain" ? "uncertain" : reply ? "replied" : "sent",
           ...(reply && state !== "bounced" ? { repliedAt: new Date(reply.at).toISOString() } : {}),
+          ...(activity.draftId && opened.get(String(activity.draftId)) ? { openedAt: new Date(opened.get(String(activity.draftId))!.first).toISOString(), opens: Number(opened.get(String(activity.draftId))!.count) } : {}),
         };
       }
       return { ...row, ...(lead ? { lead: { leadId: String(lead._id), companyName: String(lead.companyName ?? ""), ventureId: String(lead.ventureId) } } : {}), ...(track ? { track } : {}) };
@@ -118,7 +123,7 @@ export function salesMailRoutes(database: Database, config: AppConfig): Router {
     const ctx = salesCtx(database, req);
     forbidClaude(ctx.via, "Reading mail");
     const rows = await db.collection(ACCOUNTS).find({ workspaceId: ctx.workspaceId, kind: "email", ownerUserId: ctx.actor.id }).sort({ createdAt: 1 }).limit(20).toArray();
-    const accounts: MailAccount[] = rows.map((account) => ({ id: String(account._id), label: String(account.label ?? ""), address: ownAddress(account), status: String(account.status ?? "not_tested"), ventureIds: Array.isArray(account.ventureIds) ? account.ventureIds.map(String) : [], defaultFor: Array.isArray(account.defaultFor) ? account.defaultFor.map(String) : [] }));
+    const accounts: MailAccount[] = rows.map((account) => ({ id: String(account._id), label: String(account.label ?? ""), address: ownAddress(account), signature: String((account.settings as { signature?: unknown } | undefined)?.signature ?? ""), status: String(account.status ?? "not_tested"), ventureIds: Array.isArray(account.ventureIds) ? account.ventureIds.map(String) : [], defaultFor: Array.isArray(account.defaultFor) ? account.defaultFor.map(String) : [] }));
     res.json(ok(accounts));
   });
 
@@ -228,6 +233,9 @@ export function salesMailRoutes(database: Database, config: AppConfig): Router {
         source = { mail: read.mail, truncated: read.truncated, hadFiles: read.parts.some((part) => !part.inline) };
       }
       const replying = input.mode === "reply" || input.mode === "reply_all";
+      // Nothing goes out with a placeholder still in it ("[REEL LINK]").
+      const left = placeholderIn(input.subject, input.body);
+      if (left) throw new AppError(409, "CONFLICT", `The message still has ${left} in it: replace it before sending`);
       // Nothing goes to an address or domain on the do-not-contact list, except an answer to the person who wrote.
       const wrote = new Set(source && replying ? [...addressList(source.mail.from), ...addressList(source.mail.replyTo)].map((entry) => entry.address) : []);
       for (const address of [...to, ...cc]) {
@@ -237,8 +245,12 @@ export function salesMailRoutes(database: Database, config: AppConfig): Router {
         if (await suppressedBy(ctx, keys)) throw new AppError(409, "CONFLICT", `${address} is on the do-not-contact list: nothing is sent to it`);
       }
       // A new message or a forward to a lead is outreach: the sender protection counts it like a message sent from Review (the venture's
-      // daily limit per person and the mailbox's day), and an address that bounced before is not mailed again. An answer is never held.
-      const toLeads = replying ? new Map<string, AppDocument>() : await leadsByAddress(ctx, account, [...to, ...cc]);
+      // daily limit per person and the mailbox's day), and an address that bounced before is not mailed again. An answer to the people
+      // already in the conversation (who wrote, and who it went to) is never held; a lead added to an answer is outreach too.
+      const inThread = new Set(source && replying ? [source.mail.from, source.mail.replyTo, source.mail.to, source.mail.cc].flatMap((list) => addressList(list)).map((entry) => entry.address) : []);
+      const toLeads = await leadsByAddress(ctx, account, [...to, ...cc].filter((address) => !inThread.has(address)));
+      // The main domain's mailbox (replies only) never writes first to a lead: that is what the outreach mailboxes are for.
+      if (toLeads.size && !coldAllowed(account)) throw new AppError(409, "CONFLICT", `${String(account.label || "This mailbox")} is set to replies only, and ${[...toLeads.keys()][0]} is a lead: write from one of your outreach mailboxes, or turn on Cold email for this one in Sales > Channels`);
       const now = new Date();
       for (const address of toLeads.keys()) {
         const bad = await db.collection(BAD_ADDRESSES).findOne({ _id: `${ctx.workspaceId}:${normalizeEmail(address) ?? address}` as never });
@@ -253,9 +265,10 @@ export function salesMailRoutes(database: Database, config: AppConfig): Router {
       const firstLead = [...toLeads.values()][0];
       if (firstLead) {
         const ventureSettings = await settingsFor(ctx, String(firstLead.ventureId));
-        releases.push(await claimMailboxSlot(db, account, { cap: ventureSettings.dailyCaps.email, cal: calendarOf(ventureSettings), now, enforce: false }));
+        releases.push(await claimMailboxSlot(db, account, { cap: ceilingOf(account), cal: calendarOf(ventureSettings), now, enforce: false }));
       }
-      let text = input.body.replace(/\r\n?/g, "\n");
+      // The mailbox's signature goes under the person's text, above the quoted message.
+      let text = withSignature(input.body.replace(/\r\n?/g, "\n"), settings.signature);
       if (source && replying) text = `${text}\n\n${replyQuote(source.mail, input.timezone)}`;
       if (source && input.mode === "forward") text = `${text}\n\n${forwardBlock(source.mail, input.timezone)}`;
       let files = uploads;

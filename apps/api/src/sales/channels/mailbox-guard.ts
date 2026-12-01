@@ -52,7 +52,7 @@ const DAY_MS = 86_400_000;
 export type FailureKind = "password" | "slow_down" | "blocked" | "address";
 export type PauseKind = "bounces" | "slow_down" | "blocked" | "password";
 export type DnsState = "ok" | "missing" | "unknown";
-export type SenderRecords = { checkedAt: Date; spf: DnsState; dmarc: DnsState };
+export type SenderRecords = { checkedAt: Date; spf: DnsState; dmarc: DnsState; dkim?: DnsState };
 /** `guard` on a mailbox's row in `sales_channel_accounts`. */
 export type Guard = {
   pausedUntil?: Date; pausedAt?: Date; pauseKind?: PauseKind; pauseReason?: string;
@@ -74,7 +74,7 @@ export function guardOf(account: AppDocument | null | undefined): Guard {
     ...(date(raw.pausedUntil) ? { pausedUntil: raw.pausedUntil as Date } : {}), ...(date(raw.pausedAt) ? { pausedAt: raw.pausedAt as Date } : {}),
     ...(typeof raw.pauseKind === "string" ? { pauseKind: raw.pauseKind as PauseKind } : {}), ...(typeof raw.pauseReason === "string" ? { pauseReason: raw.pauseReason } : {}),
     ...(date(raw.rampSince) ? { rampSince: raw.rampSince as Date } : {}), ...(date(raw.nextAt) ? { nextAt: raw.nextAt as Date } : {}),
-    ...(dns && date(dns.checkedAt) && dns.spf && dns.dmarc ? { dns: { checkedAt: dns.checkedAt as Date, spf: dns.spf, dmarc: dns.dmarc } } : {}),
+    ...(dns && date(dns.checkedAt) && dns.spf && dns.dmarc ? { dns: { checkedAt: dns.checkedAt as Date, spf: dns.spf, dmarc: dns.dmarc, ...(dns.dkim ? { dkim: dns.dkim } : {}) } } : {}),
     ...(limit && typeof limit.day === "string" && typeof limit.limit === "number" && typeof limit.cap === "number" ? { dayLimit: limit } : {}),
   };
 }
@@ -345,9 +345,9 @@ async function txtState(resolver: GuardDns, name: string, prefix: string): Promi
  * Whether the sending domain publishes an SPF record and a DMARC record (its own, or a parent domain's down to two labels). A shared
  * mail domain (gmail.com and the like) is its provider's business: read as fine. "unknown": the lookup itself failed.
  */
-export async function lookUpSenderRecords(domain: string): Promise<{ spf: DnsState; dmarc: DnsState }> {
-  if (!dns || !domain) return { spf: "unknown", dmarc: "unknown" };
-  if (isSharedDomain(domain)) return { spf: "ok", dmarc: "ok" };
+export async function lookUpSenderRecords(domain: string, selector?: string): Promise<{ spf: DnsState; dmarc: DnsState; dkim: DnsState }> {
+  if (!dns || !domain) return { spf: "unknown", dmarc: "unknown", dkim: "unknown" };
+  if (isSharedDomain(domain)) return { spf: "ok", dmarc: "ok", dkim: "ok" };
   const spf = await txtState(dns, domain, "v=spf1");
   const labels = domain.split(".").filter(Boolean);
   let dmarc: DnsState = "missing";
@@ -356,7 +356,26 @@ export async function lookUpSenderRecords(domain: string): Promise<{ spf: DnsSta
     if (state === "ok") { dmarc = "ok"; break; }
     if (state === "unknown") dmarc = "unknown";
   }
-  return { spf, dmarc };
+  return { spf, dmarc, dkim: await dkimState(dns, domain, selector) };
+}
+
+/**
+ * DKIM: a public key under `<selector>._domainkey.<domain>`. The selector isn't public knowledge, so the mailbox's own (when set) is
+ * tried first, then the names the common providers use. "missing": none of them has a key (the provider may use another name).
+ */
+export const DKIM_SELECTORS = ["hostingermail-a", "hostingermail-b", "google", "selector1", "selector2", "titan1", "titan2", "zmail", "default", "dkim", "k1", "s1", "mail"] as const;
+async function dkimState(resolver: GuardDns, domain: string, selector?: string): Promise<DnsState> {
+  // All the names at once: one after another, a slow resolver would take minutes.
+  const names = [...new Set([selector, ...DKIM_SELECTORS].filter((value): value is string => Boolean(value)))];
+  const states = await Promise.all(names.map(async (name): Promise<DnsState> => {
+    try {
+      const records = await resolver.resolveTxt(`${name}._domainkey.${domain}`);
+      return records.some((chunks) => /(^|;)\s*p=[A-Za-z0-9+/]/.test(chunks.join(""))) ? "ok" : "missing";
+    } catch (error) {
+      return noRecord(error) ? "missing" : "unknown";
+    }
+  }));
+  return states.includes("ok") ? "ok" : states.includes("unknown") ? "unknown" : "missing";
 }
 
 /**
@@ -369,9 +388,17 @@ export async function senderRecordsFor(db: AppDb, account: AppDocument, now: Dat
   if (cached && !force && now.getTime() - cached.checkedAt.getTime() < (fine ? DNS_GOOD_MS : DNS_BAD_MS)) return cached;
   const domain = domainOf(addressOf(account));
   if (!dns || !domain) return cached;
-  const fresh: SenderRecords = { checkedAt: now, ...(await lookUpSenderRecords(domain)) };
+  const selector = String((account.settings as { dkimSelector?: unknown } | undefined)?.dkimSelector ?? "").trim() || undefined;
+  const fresh: SenderRecords = { checkedAt: now, ...(await lookUpSenderRecords(domain, selector)) };
   await db.collection(ACCOUNTS).updateOne({ _id: account._id }, { $set: { "guard.dns": fresh } }).catch(() => undefined);
   return fresh;
+}
+
+/** DKIM wasn't found under the names tried: a note (nothing is held for it, the provider may use another name). */
+export function dkimProblem(account: AppDocument, records: SenderRecords | undefined): string | undefined {
+  if (records?.dkim !== "missing") return undefined;
+  const domain = domainOf(addressOf(account)) || "This domain";
+  return `DKIM wasn't found for ${domain} under the usual names: turn it on with your mail provider, or if it is on, enter its selector in this mailbox's settings (Advanced)`;
 }
 
 /** What is missing on the sending domain, in plain words, or undefined (also when the lookup failed: nothing is held for that). */
@@ -428,10 +455,12 @@ export function protectionOf(account: AppDocument, now = new Date()): Record<str
   const domainNote = recordsProblem(account, guard.dns);
   // The limit of its last sending day, while that is recent (a mailbox that stopped sending a week ago says nothing).
   const limit = guard.dayLimit && guard.dayLimit.limit < guard.dayLimit.cap && guard.dayLimit.day >= shiftDate(localDay(now), -7) ? guard.dayLimit : undefined;
-  if (!pause && !domainNote && !limit) return undefined;
+  const dkimNote = dkimProblem(account, guard.dns);
+  if (!pause && !domainNote && !limit && !dkimNote) return undefined;
   return {
     ...(pause ? { pausedUntil: pause.until, pauseKind: pause.kind, pauseNote: pauseWords(account, now) } : {}),
     ...(domainNote ? { domainNote: `${domainNote}.` } : {}),
+    ...(dkimNote ? { dkimNote } : {}),
     ...(limit ? { dayLimit: limit.limit, dayCap: limit.cap } : {}),
   };
 }

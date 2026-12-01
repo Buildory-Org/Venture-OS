@@ -27,7 +27,8 @@ import { CHANNEL_WORDS, sendBlocker } from "../drafts.js";
 import { loadLead, requireLeadEditor, versionBlocker } from "../leads.js";
 import { calendarOf, loadSettings } from "../settings.js";
 import { WORK_START_HOUR, inWorkingWindow, localDay, localMoment, nextWorkingDate } from "../workdays.js";
-import { chooseSendAccount, missingSecrets, pickSendAccount, usableAccounts, type ChannelEnv } from "./accounts.js";
+import { missingSecrets, usableAccounts, type ChannelEnv } from "./accounts.js";
+import { pickMailbox } from "./pool.js";
 import { STALE_SEND_MS, SendCapReached, SendFailed, flipStaleSend, sendDraftThrough } from "./dispatch.js";
 import { DNS_RECHECK_MS, PASSWORD_PAUSE_MS, SLOW_DOWN_PAUSE_MS, addressBlocker, canReceiveMail, guardOf, noteBadAddress, pauseMailbox, pausedNow, recordsProblem, senderRecordsFor, spaceMailbox } from "./mailbox-guard.js";
 
@@ -51,6 +52,10 @@ export const MAX_WAITS = 2;
 const CLAIM_MS = 5 * 60_000;
 /** 4 minutes between one sender's messages, plus up to 6 more so they don't go out like clockwork: a day's 20 emails take over two hours. */
 export const defaultGapMs = () => 4 * 60_000 + Math.floor(Math.random() * 6 * 60_000);
+/** The shortest wait between two of one sender's emails when they go from different mailboxes of the pool. */
+const MIN_SENDER_GAP_MS = 60_000;
+/** A mailbox whose send failed rests this long before the rotation picks it again. */
+export const FAILED_MAILBOX_REST_MS = 30 * 60_000;
 
 /** Why a draft on another channel isn't queued, in the words the person sees. */
 const NOT_EMAIL: Readonly<Record<string, string>> = {
@@ -117,22 +122,22 @@ export async function enqueueDraft(ctx: SalesCtx, env: ChannelEnv, draft: AppDoc
   // An address that bounced, was refused or takes no mail is never queued again (mailbox-guard.ts).
   const badAddress = await addressBlocker(ctx, draft, lead);
   if (badAddress) return refuse(badAddress);
-  // The mailbox it would go from: the one named, else the sender's default for the venture (or their only one). Checked now so the person
-  // hears at once; the worker picks it again when it sends.
-  let account: AppDocument | undefined;
+  // The mailbox it would go from: the one named, else the outreach pool's pick (pool.ts). Checked now so the person hears at once; the
+  // worker picks again when it sends (the pool may have moved on by then).
+  let account: AppDocument;
+  let poolSize = 1;
   try {
-    if (options.accountId) account = await pickSendAccount(ctx, ventureId, "email", options.accountId);
-    else {
-      const usable = await usableAccounts(ctx, ventureId, "email");
-      account = chooseSendAccount(usable, ventureId);
-      if (!account) return refuse(usable.length ? "You have several mailboxes for this venture: choose one, or make one the default in Sales > Channels" : NO_MAILBOX);
-    }
+    if (!options.accountId && !(await usableAccounts(ctx, ventureId, "email")).length) return refuse(NO_MAILBOX);
+    const pick = await pickMailbox(ctx, { ventureId, leadId: String(lead._id), purpose: draft.purpose, accountId: options.accountId, now, cal: calendarOf(await settingsFor(ctx, ventureId)), env });
+    account = (pick as { account: AppDocument }).account;
+    poolSize = pick.pool;
   } catch (error) {
     return refuse(error instanceof AppError && error.status === 404 ? "That mailbox wasn't found: pick another one" : reasonOf(error));
   }
   if (missingSecrets(env, account).length) return refuse(`${String(account.label)} needs to be reconnected: its saved password can't be read. Enter it again in Sales > Channels`);
 
-  const notBefore = await nextSlot(ctx, ventureId, now, (options.gapMs ?? defaultGapMs)());
+  // With several mailboxes the sender's emails are spaced by the gap shared between them (each mailbox still keeps the whole gap).
+  const notBefore = await nextSlot(ctx, ventureId, now, Math.max(MIN_SENDER_GAP_MS, Math.round((options.gapMs ?? defaultGapMs)() / Math.max(1, poolSize))));
   // `version` is the `updatedAt` this write sets: anything that changes the draft after it moves `updatedAt` again, and the worker won't send.
   const entry = { at: now, by: ctx.actor.id, ...(options.auto ? { auto: true } : {}), ...(options.accountId ? { accountId: String(account._id) } : {}), version: now, notBefore, attempts: 0 };
   const queued = await atomic(ctx.database, async (session) => {
@@ -229,10 +234,9 @@ export function createSendQueue(options: SendQueueOptions): SendQueue {
     } }, { upsert: true });
   }
 
-  /** The mailbox a queued email would go from: the one named when it was queued, else the sender's default for the venture (or their only one). */
-  async function mailboxOf(ctx: SalesCtx, ventureId: string, entry: QueueEntry): Promise<AppDocument | undefined> {
-    try { return entry.accountId ? await pickSendAccount(ctx, ventureId, "email", entry.accountId) : chooseSendAccount(await usableAccounts(ctx, ventureId, "email"), ventureId); }
-    catch { return undefined; }
+  /** Only this email waits (it keeps its mailbox while the sender's other emails go from the pool's other mailboxes). */
+  async function waitThis(draft: AppDocument, entry: QueueEntry, until: Date) {
+    await drafts.updateOne({ _id: draft._id, "sendQueue.at": entry.at }, { $set: { "sendQueue.notBefore": until } });
   }
 
   /** Held: the autopilot's automatic step never queues it again (a person still can, which lifts the hold). */
@@ -323,24 +327,20 @@ export function createSendQueue(options: SendQueueOptions): SendQueue {
     try { lead = await loadLead(ctx, String(draft.leadId)); }
     catch { return remove(draft, entry, "The lead was deleted, or the sender can no longer open it", at); }
     if (time(draft.updatedAt) !== time(entry.version)) return remove(draft, entry, CHANGED, at);
-    // The mailbox it goes from (mailbox-guard.ts). Not found or not usable: the send below refuses in its own words.
-    const mailbox = await mailboxOf(ctx, ventureId, entry);
-    if (mailbox) {
-      // Paused (bounces, the mail server's push-back, a refused password): the sender's emails stay queued and wait for the pause to end.
-      const paused = pausedNow(mailbox, at);
-      if (paused) { await holdSender(draft, entry, inWorkingWindow(paused.until, cal), false); return "waiting"; }
-      // This mailbox's last message (for any venture) went less than the gap ago.
-      const turn = guardOf(mailbox).nextAt;
-      if (turn && turn.getTime() > at.getTime()) { await holdSender(draft, entry, inWorkingWindow(turn, cal), false); return "waiting"; }
+    // The mailbox it goes from (pool.ts): the one named when it was queued, the lead's own mailbox, else the pool's best one now. A paused
+    // or full mailbox, or one whose turn hasn't come, makes it wait: only this email when it keeps its mailbox, else the sender's emails.
+    let pick: Awaited<ReturnType<typeof pickMailbox>>;
+    try { pick = await pickMailbox(ctx, { ventureId, leadId: String(lead._id), purpose: draft.purpose, accountId: entry.accountId, now: at, cal, queue: true, auto: Boolean(entry.auto), env }); }
+    catch (error) { return remove(draft, entry, reasonOf(error), at); }
+    if ("wait" in pick) {
+      const until = inWorkingWindow(pick.why === "records" ? new Date(at.getTime() + DNS_RECHECK_MS) : pick.wait, cal);
+      if (pick.sticky) await waitThis(draft, entry, until); else await holdSender(draft, entry, until, false);
       // Nobody reads an automatic email before it goes, so it only goes from a domain that publishes SPF and DMARC records.
-      if (entry.auto) {
-        const problem = recordsProblem(mailbox, await senderRecordsFor(db, mailbox, at));
-        if (problem) {
-          await holdSender(draft, entry, inWorkingWindow(new Date(at.getTime() + DNS_RECHECK_MS), cal), false);
-          await tellSender(draft, entry, String(mailbox._id), `mailbox:${String(mailbox._id)}:records:${localDay(at, cal)}`, "Automatic sending is waiting", `${problem}. Until then nothing is sent without a person's approval; approved emails still go.`, at);
-          return "waiting";
-        }
-      }
+      if (pick.why === "records" && pick.account) await tellSender(draft, entry, String(pick.account._id), `mailbox:${String(pick.account._id)}:records:${localDay(at, cal)}`, "Automatic sending is waiting", `${pick.problem ?? "The sending domain lacks a record"}. Until then nothing is sent without a person's approval; approved emails still go.`, at);
+      return "waiting";
+    }
+    const mailbox = pick.account;
+    {
       // The lead's domain takes no mail at all: sending would only bounce.
       const to = emailOf(lead);
       if (to && !await canReceiveMail(to)) {
@@ -353,7 +353,7 @@ export function createSendQueue(options: SendQueueOptions): SendQueue {
     const started = Date.now();
     const line = (outcome: string) => log({ level: "info", event: "sales.send_queue.send", draftId: String(draft._id), ventureId, attempt: entry.attempts + 1, outcome, ms: Date.now() - started });
     try {
-      const result = await sendDraftThrough(ctx, env, draft, lead, { requestId, expectedUpdatedAt: new Date(time(entry.version)).toISOString(), queueEntry: entry.at, ...(entry.accountId ? { accountId: entry.accountId } : {}) });
+      const result = await sendDraftThrough(ctx, env, draft, lead, { requestId, expectedUpdatedAt: new Date(time(entry.version)).toISOString(), queueEntry: entry.at, accountId: String(mailbox._id) });
       if (result.outcome === "uncertain") {
         // dispatch.ts took it out of the queue; the person says whether it went (It went out / It didn't go).
         line("uncertain");
@@ -363,11 +363,13 @@ export function createSendQueue(options: SendQueueOptions): SendQueue {
         return "uncertain";
       }
       line("sent");
-      const spaced = new Date(at.getTime() + gap());
-      const next = inWorkingWindow(spaced, cal);
+      // Each mailbox keeps the whole gap (4 to 10 minutes) to its next email; with several mailboxes in the pool, the sender's next email
+      // may go sooner, from another one.
+      const gapMs = gap();
+      const next = inWorkingWindow(new Date(at.getTime() + Math.max(MIN_SENDER_GAP_MS, Math.round(gapMs / Math.max(1, pick.pool)))), cal);
       await db.collection(SENDER_LOCKS).updateOne({ _id: senderKey(draft, entry) as never }, { $set: { lastSentAt: at, nextAt: next } });
       // The mailbox's own turn is the bare gap: another venture it sends for has its own working days.
-      if (mailbox) await spaceMailbox(db, String(mailbox._id), spaced);
+      await spaceMailbox(db, String(mailbox._id), new Date(at.getTime() + gapMs));
       await holdSender(draft, entry, next, true);
       const day = localDay(at, cal);
       // The day's `sent` (autopilot/days.ts keeps the same row shape, with $inc so no count is lost).
@@ -385,16 +387,21 @@ export function createSendQueue(options: SendQueueOptions): SendQueue {
       // A refused password is never about the email. "Slow down" or a block usually isn't either, but an email that alone keeps getting
       // that answer (the others go) has used its waits: from then on the answer is its own failed try, below.
       const pauses = kind === "password" || ((kind === "slow_down" || kind === "blocked") && (entry.waits ?? 0) < MAX_WAITS);
-      if (mailbox && pauses) {
+      if (pauses) {
         line(kind!);
         const until = kind === "password" ? new Date(at.getTime() + PASSWORD_PAUSE_MS) : kind === "slow_down" ? new Date(at.getTime() + SLOW_DOWN_PAUSE_MS) : localMoment(nextWorkingDate(localDay(at, cal), cal), WORK_START_HOUR, 0, cal);
         const reason = kind === "password" ? "The mailbox refused its password: enter it again in Sales > Channels" : kind === "slow_down" ? "The mail server asked to slow down" : "The mail server limited or blocked sending from this mailbox";
         await pauseMailbox(db, mailbox, { kind: kind as "password" | "slow_down" | "blocked", reason, until }, at);
         const resume = inWorkingWindow(until, cal);
-        await holdSender(draft, entry, resume, false);
+        // With other mailboxes in the pool the sender's emails go on from them: a rotated email tries again in a minute (from another
+        // mailbox); one that keeps this mailbox (the lead's own, or the one a person named) waits for it alone. With one mailbox, everything
+        // the sender queued waits.
+        const others = pick.pool > 1;
+        const rotates = others && pick.how === "rotation";
+        if (!others) await holdSender(draft, entry, resume, false);
         // Nothing went out: it keeps its tries, and its next send is a new request (not a replay of this answer). After a "slow down" or a
         // block it goes to the back of the sender's line, so the other emails show whether the answer was about the mailbox or about this one.
-        await drafts.updateOne({ _id: draft._id, "sendQueue.at": entry.at }, { $inc: { "sendQueue.waits": 1 }, ...(kind === "password" ? {} : { $set: { "sendQueue.notBefore": new Date(resume.getTime() + 1_000) } }) });
+        await drafts.updateOne({ _id: draft._id, "sendQueue.at": entry.at }, { $inc: { "sendQueue.waits": 1 }, ...(kind === "password" && !others ? {} : { $set: { "sendQueue.notBefore": rotates ? new Date(at.getTime() + 60_000) : new Date(resume.getTime() + 1_000) } }) });
         return "waiting";
       }
       // The lead's address was refused (dispatch.ts remembered it): trying again would only be refused again.
@@ -408,8 +415,12 @@ export function createSendQueue(options: SendQueueOptions): SendQueue {
       line("failed");
       const attempts = entry.attempts + 1;
       const message = error instanceof AppError ? error.message : "The send failed";
+      // A rotated email's failure may be its mailbox's (its server unreachable, the sender refused): that mailbox rests, so the next emails,
+      // and this one's next try in a minute, go from another. One that keeps its mailbox tries it again later.
+      const rotates = pick.pool > 1 && pick.how === "rotation";
+      if (rotates) await spaceMailbox(db, String(mailbox._id), new Date(at.getTime() + FAILED_MAILBOX_REST_MS));
       if (attempts >= MAX_ATTEMPTS) return remove(draft, entry, `It didn't go after ${attempts} tries: ${message}`, at);
-      await drafts.updateOne({ _id: draft._id, "sendQueue.at": entry.at }, { $set: { "sendQueue.attempts": attempts, "sendQueue.lastError": message.slice(0, 300), "sendQueue.notBefore": inWorkingWindow(new Date(at.getTime() + RETRY_MS), cal) } });
+      await drafts.updateOne({ _id: draft._id, "sendQueue.at": entry.at }, { $set: { "sendQueue.attempts": attempts, "sendQueue.lastError": message.slice(0, 300), "sendQueue.notBefore": inWorkingWindow(new Date(at.getTime() + (rotates ? 60_000 : RETRY_MS)), cal) } });
       return "retry";
     }
   }

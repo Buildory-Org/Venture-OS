@@ -132,17 +132,21 @@ test("the rules themselves: the warm-up steps, what a mail server's answer means
     "good.example": ["google-site-verification=abc", "v=spf1 include:_spf.mail.example ~all"], "_dmarc.good.example": ["v=DMARC1; p=none"],
     "nodmarc.example": ["v=spf1 -all"], "nospf.example": ["some-other-record"], "_dmarc.nospf.example": ["v=DMARC1; p=quarantine"],
     "mail.parent.example": ["v=spf1 -all"], "_dmarc.parent.example": ["V=DMARC1; p=reject"],
+    "hostingermail-a._domainkey.good.example": ["v=DKIM1; k=rsa; p=MIGfMA0GCSqGSIb3DQEB"], "mine._domainkey.nodmarc.example": ["k=rsa; p=MIIBIjANBgkq"],
   }, mx: { "takes.example": ["mx1.takes.example"], "null.example": ["."] }, a: { "onlya.example": ["203.0.113.9"], "nomail.example": [] }, aaaa: { "onlyv6.example": ["2001:db8::9"] }, broken: ["slow.example", "_dmarc.slow.example", "flaky.example"] });
   const restore = useGuardDnsForTests(dns);
   try {
-    assert.deepEqual(await lookUpSenderRecords("good.example"), { spf: "ok", dmarc: "ok" });
-    assert.deepEqual(await lookUpSenderRecords("nodmarc.example"), { spf: "ok", dmarc: "missing" });
-    assert.deepEqual(await lookUpSenderRecords("nospf.example"), { spf: "missing", dmarc: "ok" });
-    assert.deepEqual(await lookUpSenderRecords("mail.parent.example"), { spf: "ok", dmarc: "ok" }, "a parent domain's DMARC record covers it");
-    assert.deepEqual(await lookUpSenderRecords("nothing.example"), { spf: "missing", dmarc: "missing" });
-    assert.deepEqual(await lookUpSenderRecords("slow.example"), { spf: "unknown", dmarc: "unknown" });
+    // DKIM: the usual selectors (Hostinger's hostingermail-a first), or the mailbox's own; a note only, never a hold.
+    assert.deepEqual(await lookUpSenderRecords("good.example"), { spf: "ok", dmarc: "ok", dkim: "ok" });
+    assert.deepEqual(await lookUpSenderRecords("nodmarc.example"), { spf: "ok", dmarc: "missing", dkim: "missing" });
+    assert.deepEqual(await lookUpSenderRecords("nodmarc.example", "mine"), { spf: "ok", dmarc: "missing", dkim: "ok" }, "the mailbox's own selector");
+    assert.deepEqual(await lookUpSenderRecords("nospf.example"), { spf: "missing", dmarc: "ok", dkim: "missing" });
+    assert.deepEqual(await lookUpSenderRecords("mail.parent.example"), { spf: "ok", dmarc: "ok", dkim: "missing" }, "a parent domain's DMARC record covers it");
+    assert.deepEqual(await lookUpSenderRecords("nothing.example"), { spf: "missing", dmarc: "missing", dkim: "missing" });
+    assert.deepEqual((await lookUpSenderRecords("slow.example")).spf, "unknown");
+    assert.deepEqual((await lookUpSenderRecords("slow.example")).dmarc, "unknown");
     dns.asked.length = 0;
-    assert.deepEqual(await lookUpSenderRecords("gmail.com"), { spf: "ok", dmarc: "ok" });
+    assert.deepEqual(await lookUpSenderRecords("gmail.com"), { spf: "ok", dmarc: "ok", dkim: "ok" });
     assert.deepEqual(dns.asked, [], "a shared mail domain is its provider's business: nothing is looked up");
     const box = (address: string) => ({ _id: "box", kind: "email", settings: { address } });
     assert.match(String(recordsProblem(box("a@nodmarc.example"), { checkedAt: T0, spf: "ok", dmarc: "missing" })), /^nodmarc\.example has no DMARC record, so mail servers can't tell .* add it where the domain is managed$/);
@@ -163,7 +167,7 @@ test("the rules themselves: the warm-up steps, what a mail server's answer means
     assert.deepEqual(dns.asked, [], "one lookup per domain a day");
   } finally { restore(); }
   // Under the test runner nothing is looked up unless a test hands in a resolver.
-  assert.deepEqual(await lookUpSenderRecords("good.example"), { spf: "unknown", dmarc: "unknown" });
+  assert.deepEqual(await lookUpSenderRecords("good.example"), { spf: "unknown", dmarc: "unknown", dkim: "unknown" });
   assert.equal(await canReceiveMail("asha@gone.example"), true);
 });
 
@@ -199,10 +203,10 @@ test("the warm-up: the queue sends 5 a day from a new mailbox and the rest wait 
       assert.equal(await db.collection("notification_outbox").countDocuments({ resourceType: { $in: ["draft", "channel_account"] } }), 0);
       const row = (await db.collection(MAILBOX_DAYS).findOne({ _id: `${box.id}:${today()}` as never }))!;
       assert.deepEqual([row.count, row.accountId, row.day], [WARMUP_START, box.id, today()]);
-      assert.deepEqual(guardOf(await account()).dayLimit, { day: today(), limit: 5, cap: 20 });
+      assert.deepEqual(guardOf(await account()).dayLimit, { day: today(), limit: 5, cap: 25 }, "the mailbox's own ceiling (25 unless set)");
       // The mailbox's card says so; the stored `guard` itself is never returned.
       const shown = channelAccountSchema.parse((await expect(200, "GET", "/sales/channels?ventureId=venture-a", "member")).data.find((item: any) => item.id === box.id));
-      assert.deepEqual(shown.protection, { dayLimit: 5, dayCap: 20 });
+      assert.deepEqual(shown.protection, { dayLimit: 5, dayCap: 25 });
       assert.equal(JSON.stringify((await expect(200, "GET", "/sales/channels?ventureId=venture-a", "member")).body).includes("\"guard\""), false);
 
       // A person's own "Send now" is their decision: it goes, and it is counted.
@@ -524,8 +528,8 @@ test("the domain's records and the lead's mail server: automatic sending waits f
       assert.match(String(shown.protection?.domainNote), /^acme\.example has no DMARC record.*managed\.$/);
       const tested = (await expect(200, "POST", `/sales/channels/${box.id}/test`, "member")).data;
       assert.equal(tested.ok, true, "the mailbox itself works: the test passes");
-      assert.deepEqual(tested.checks.at(-1).name, "Domain records (SPF, DMARC)");
-      assert.equal(tested.checks.at(-1).ok, false);
+      const records = tested.checks.find((check: { name: string }) => check.name === "Domain records (SPF, DMARC)");
+      assert.equal(records?.ok, false);
       const status = await autopilotBlockers(db, { ...config, SALES_AUTOPILOT: "on" }, "workspace-a", "venture-a", autopilotSettingsSchema.parse({ enabled: true, send: "automatic", runAsUserId: "user-member" }));
       assert.ok(status.partial.some((blocker) => blocker.step === "send" && /^Automatic sending waits: acme\.example has no DMARC record/.test(blocker.text)));
 
@@ -538,7 +542,11 @@ test("the domain's records and the lead's mail server: automatic sending waits f
       // The record is added and the person presses Test (it looks the records up again): the automatic email goes on its next turn.
       dns.resolveTxt = async (name) => { if (name === "acme.example") return [["v=spf1 ~all"]]; if (name === "_dmarc.acme.example") return [["v=DMARC1; p=none; rua=mailto:dmarc@acme.example"]]; throw Object.assign(new Error("ENOTFOUND"), { code: "ENOTFOUND" }); };
       const fine = (await expect(200, "POST", `/sales/channels/${box.id}/test`, "member")).data;
-      assert.deepEqual([fine.checks.at(-1).name, fine.checks.at(-1).ok, fine.checks.at(-1).detail], ["Domain records (SPF, DMARC)", true, "Found: mail servers can tell this domain's mail is really yours"]);
+      const found = fine.checks.find((check: { name: string }) => check.name === "Domain records (SPF, DMARC)");
+      assert.deepEqual([found?.ok, found?.detail], [true, "Found: mail servers can tell this domain's mail is really yours"]);
+      // DKIM under none of the usual names: a note in the test, never a hold.
+      const dkim = fine.checks.find((check: { name: string }) => check.name === "DKIM");
+      assert.deepEqual([dkim?.ok, dkim?.detail], [false, "DKIM wasn't found for acme.example under the usual names: turn it on with your mail provider, or if it is on, enter its selector in this mailbox's settings (Advanced)"]);
       assert.deepEqual([guardOf(await account()).dns?.spf, guardOf(await account()).dns?.dmarc], ["ok", "ok"]);
       clock = new Date(clock.getTime() + DNS_RECHECK_MS + MIN);
       assert.equal(await q.runOnce(), 1);

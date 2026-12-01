@@ -224,6 +224,8 @@ export const draftSchema = z.object({
   sentAt: isoDateSchema.optional(), sentBy: idSchema.optional(), sentVia: draftSendInputSchema.shape.sentVia.optional(), createdAt: isoDateSchema, updatedAt: isoDateSchema,
   /** Sent through a connected account: which one, and the delivery (an "uncertain" one waits for a person to say whether it went out). */
   sentAccountId: idSchema.optional(), delivery: deliverySchema.optional(),
+  /** Opens of a sent email that carried the tracking picture (the venture's `trackOpens`): the first, the last and how many. */
+  opens: z.object({ first: isoDateSchema, last: isoDateSchema, count: z.number().int().positive() }).optional(),
   /** Waiting in the send queue (docs/sales-autopilot.md): the app sends it through `by`'s mailbox at or after `notBefore`. Only a ready draft has one. */
   sendQueue: draftSendQueueSchema.optional(),
   /** The autopilot's tries on this draft (its review, its rewrite); a value it can't read never breaks a list. */
@@ -414,10 +416,40 @@ export const salesSettingsSchema = z.object({
   approvalMode: z.enum(["claude_review_enough", "person_approves_every_message"]).default("claude_review_enough"),
   allowedChannels: z.array(z.enum(SALES_CHANNELS)).min(1).default([...DEFAULT_SALES_CHANNELS]).transform((channels) => [...new Set(channels)]),
   timezone: timezoneSchema.default("Asia/Kolkata"),
+  /**
+   * Open tracking for first messages and follow-ups by email (docs/sales-channels.md section 3c). Off by default: it sends the email with
+   * an HTML part and a tiny picture, which spam filters count against a new domain, and some mail apps open every picture by themselves.
+   */
+  trackOpens: z.boolean().default(false),
   /** The autopilot (docs/sales-autopilot.md): off until a head switches it on. Saved through PUT /sales/autopilot, never through PUT /sales/settings. */
   autopilot: autopilotSettingsSchema.prefault({}),
 });
 export type SalesSettings = z.infer<typeof salesSettingsSchema>;
+
+/**
+ * A placeholder left in a message for a person to fill ("[REEL LINK]", "[Your Name]", "{{company}}"): nothing goes out while one is there
+ * (the send, the queue and Mail refuse it, and Review says so). A bracket counts when it names something to fill in (a name, a link, a
+ * company, "insert", "your" …) or is all capital words ("[CLIENT WIN]"); a mail system's tag ("Re: [EXTERNAL] …", "[ACME-42]"), a
+ * reference ("[PO 4567]") or a Markdown link's text doesn't. A subject's leading "Re:", "Fwd:" and [tags] aren't looked at.
+ * Returns the first one found, or undefined.
+ */
+const PLACEHOLDER_WORDS = /\b(?:name|first ?name|last ?name|surname|company|business|brand|link|url|reel|video|insert|add|your|their|city|location|address|date|day|time|month|year|tbd|todo|placeholder|fill|number|price|amount|percent|client|customer|result|metric|stats?|product|service|offer|phone|email|website|site|handle|title|role|contact|signature|calendly|booking|case study|portfolio|logo|image|screenshot|recipient|industry|niche|topic|pain|benefit|goal|competitor|x+)\b/i;
+const BRACKETED = /\[([^[\]\n]{1,60})\]|\{\{\s*[\w .-]{1,40}?\s*\}\}/g;
+const SUBJECT_PREFIXES = /^(?:\s*(?:(?:re|fwd?|fw|aw|wg|sv|vs|tr|antw)\s*:|\[[^[\]\n]{0,60}\]))+/i;
+export function placeholderIn(subject?: string | null, body?: string | null): string | undefined {
+  for (const text of [subject ? subject.replace(SUBJECT_PREFIXES, "") : undefined, body]) {
+    if (!text) continue;
+    const head = text.slice(0, 60_000);
+    for (const match of head.matchAll(BRACKETED)) {
+      if (match[1] === undefined) return match[0]; // {{ … }}
+      if (head[match.index + match[0].length] === "(") continue; // [text](link)
+      const inner = match[1].trim();
+      if (inner.split(/\s+/).length > 6) continue;
+      if (PLACEHOLDER_WORDS.test(inner) || /^[A-Z]{2,}(?:[ _/-][A-Z]{2,}){1,5}$/.test(inner)) return match[0];
+    }
+  }
+  return undefined;
+}
 /** What PUT /sales/settings takes: everything but the autopilot, which keeps what is stored. */
 export const salesSettingsInputSchema = salesSettingsSchema.omit({ autopilot: true });
 export const salesSettingsViewSchema = salesSettingsSchema.extend({ ventureId: idSchema, updatedAt: isoDateSchema.optional(), updatedBy: idSchema.optional() });

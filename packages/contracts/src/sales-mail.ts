@@ -23,6 +23,8 @@ export const mailLeadSchema = z.object({ leadId: idSchema, companyName: z.string
 export const mailTrackSchema = z.object({
   draftId: idSchema.optional(), leadId: idSchema, companyName: z.string(),
   state: z.enum(["sent", "bounced", "uncertain", "replied"]), repliedAt: isoDateSchema.optional(),
+  /** The email carried the tracking picture and it was loaded (some mail apps load every picture by themselves). */
+  openedAt: isoDateSchema.optional(), opens: z.number().int().positive().optional(),
 });
 export type MailTrack = z.infer<typeof mailTrackSchema>;
 
@@ -94,5 +96,5 @@ export const mailSendResultSchema = z.object({
 export type MailSendResult = z.infer<typeof mailSendResultSchema>;
 
 /** The mailboxes a person can open here: their own connected email accounts. */
-export const mailAccountSchema = z.object({ id: idSchema, label: z.string(), address: z.string(), status: z.string(), ventureIds: z.array(idSchema), defaultFor: z.array(idSchema) });
+export const mailAccountSchema = z.object({ id: idSchema, label: z.string(), address: z.string(), status: z.string(), ventureIds: z.array(idSchema), defaultFor: z.array(idSchema), signature: z.string().default("") });
 export type MailAccount = z.infer<typeof mailAccountSchema>;

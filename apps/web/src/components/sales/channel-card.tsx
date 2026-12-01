@@ -2,7 +2,7 @@
 import { useId, useState } from "react";
 import clsx from "clsx";
 import type { ChannelAccount, ChannelAccountTest } from "@venture-studio/contracts";
-import { Check, ChevronDown, CircleAlert, Edit } from "@/components/ui/icons";
+import { Check, ChevronDown, CircleAlert, Edit, Info } from "@/components/ui/icons";
 import { toast } from "@/components/ui/toast";
 import { describeError } from "@/lib/errors";
 import { ActionLabel, Badge, Notice, primaryClass, secondaryClass } from "@/components/studio/primitives";
@@ -42,6 +42,9 @@ export function ChannelCard({ account, mine, onEdit, onChanged }: { account: Cha
   // What the sender protection is doing for this mailbox: a pause of its send queue, a record its domain lacks, its warm-up limit.
   const protection = account.enabled ? account.protection : undefined;
   const protectionNotes = [protection?.pauseNote, protection?.domainNote].filter((text): text is string => Boolean(text));
+  // A mailbox's part in the venture's outreach pool today (cold email from it, or replies only), and the first line of its signature.
+  const pool = email && account.enabled ? account.pool : undefined;
+  const signatureLine = email?.signature?.split("\n").map((line) => line.trim()).find(Boolean) ?? "";
 
   async function run(name: NonNullable<typeof busy>, action: () => Promise<void>) {
     setBusy(name); setError("");
@@ -63,7 +66,7 @@ export function ChannelCard({ account, mine, onEdit, onChanged }: { account: Cha
     account.lastCheckedAt ? `Tested ${timeAgo(account.lastCheckedAt)}` : "",
     email ? (email.syncInbox ? `Reads replies${account.lastSyncAt ? ` · checked ${timeAgo(account.lastSyncAt)}` : ""}` : "Doesn't read replies") : "",
     email?.saveToSent ? "Saves a copy in Sent" : "",
-    protection?.dayLimit !== undefined && protection.dayCap !== undefined ? `Warming up: the queue sends up to ${protection.dayLimit} a day for now (${protection.dayCap} later)` : "",
+    !pool && protection?.dayLimit !== undefined && protection.dayCap !== undefined ? `Warming up: the queue sends up to ${protection.dayLimit} a day for now (${protection.dayCap} later)` : "",
   ].filter(Boolean);
 
   return <li className={clsx("min-w-0 rounded-2xl border bg-white p-4 transition-colors duration-150", account.enabled ? "border-neutral-200" : "border-dashed border-neutral-200 bg-neutral-50")}>
@@ -80,6 +83,7 @@ export function ChannelCard({ account, mine, onEdit, onChanged }: { account: Cha
 
     {note && !result && <p className="mt-3 flex items-start gap-2 rounded-xl bg-danger-surface p-3 text-xs font-semibold leading-5 text-danger-text"><CircleAlert size={14} aria-hidden="true" className="mt-0.5 shrink-0" /><span className="min-w-0 [overflow-wrap:anywhere]">{note}</span></p>}
     {protectionNotes.map((text) => <p key={text} className="mt-3 flex items-start gap-2 rounded-xl bg-warning-surface p-3 text-xs font-semibold leading-5 text-warning-text"><CircleAlert size={14} aria-hidden="true" className="mt-0.5 shrink-0" /><span className="min-w-0 [overflow-wrap:anywhere]">{text}</span></p>)}
+    {protection?.dkimNote && <p className="mt-2 flex items-start gap-1.5 text-xs leading-5 text-neutral-500"><Info size={13} aria-hidden="true" className="mt-[3px] shrink-0 text-neutral-400" /><span className="min-w-0 [overflow-wrap:anywhere]">{protection.dkimNote}</span></p>}
     {owner && unreadable.length > 0 && <p className="mt-3 flex items-start gap-2 rounded-xl bg-warning-surface p-3 text-xs font-semibold leading-5 text-warning-text"><CircleAlert size={14} aria-hidden="true" className="mt-0.5 shrink-0" /><span>The saved {unreadable.join(" and ")} can&apos;t be read any more. Choose Edit and enter {unreadable.length > 1 ? "them" : "it"} again.</span></p>}
     {account.status === "not_tested" && owner && account.enabled && !linkedin && <p className="mt-3 text-xs leading-5 text-neutral-500">Not checked yet. Press Test: it {email ? "signs in to the mailbox" : "checks it with Meta"} without sending anything.</p>}
 
@@ -93,7 +97,11 @@ export function ChannelCard({ account, mine, onEdit, onChanged }: { account: Cha
           : <span key={ventureId} className={clsx("inline-flex min-h-7 items-center gap-1 rounded-lg px-2 text-xs font-semibold", isDefault ? "bg-primary-50 text-primary-800" : "bg-neutral-100 text-neutral-600")}>{text}</span>;
       })}</div>
     </div>
+    {pool && <p className="mt-2.5 text-xs font-semibold text-neutral-700">{pool.cold
+      ? <><span className="tnum">Cold email · {pool.sentToday} of {pool.limitToday} today</span>{pool.limitToday < pool.ceiling && <span className="tnum font-medium text-neutral-500"> (warming up to {pool.ceiling})</span>}</>
+      : "Replies only"}</p>}
     {facts.length > 0 && <p className="mt-2 text-[11px] font-medium text-neutral-400">{facts.join(" · ")}</p>}
+    {signatureLine && <p className="mt-1 truncate text-[11px] text-neutral-400" title={email?.signature}>Signature: {signatureLine}</p>}
 
     {(owner || account.canManage) && <div className="mt-3 flex flex-wrap items-center gap-2">
       {owner && !linkedin && <button type="button" onClick={test} disabled={busy !== null || !account.enabled} className={clsx(account.status === "connected" || !account.enabled ? secondaryClass : primaryClass, compact)}><ActionLabel busy={busy === "test"} busyText="Testing…" idle="Test" /></button>}

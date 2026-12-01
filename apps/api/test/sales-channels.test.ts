@@ -174,11 +174,12 @@ test("connecting accounts: secrets never come back, who may connect, see and cha
     assert.deepEqual((await expect(200, "DELETE", `/sales/channels/${second.id}`, "boss")).data, { deleted: true });
     assert.equal(await db.collection("sales_channel_accounts").countDocuments({ _id: second.id }), 0);
 
-    // At most five mailboxes per person (each is read every few minutes): the sixth is refused in plain words; others still may connect.
-    for (const name of ["two", "three", "four", "five"]) await expect(201, "POST", "/sales/channels", "member", { ...mailbox(`${name}@acme.example`), defaultFor: [] });
-    const sixth = await expect(409, "POST", "/sales/channels", "member", { ...mailbox("six@acme.example"), defaultFor: [] });
-    assert.match(sixth.body.error.message, /^You can connect at most 5 mailboxes: remove one you no longer use first$/);
-    assert.equal(await db.collection("sales_channel_accounts").countDocuments({ kind: "email", ownerUserId: "user-member" }), 5);
+    // At most ten mailboxes per person (each is read every few minutes; an outreach pool needs several): the eleventh is refused in plain
+    // words; others still may connect.
+    for (const name of ["two", "three", "four", "five", "six", "seven", "eight", "nine", "ten"]) await expect(201, "POST", "/sales/channels", "member", { ...mailbox(`${name}@acme.example`), defaultFor: [] });
+    const eleventh = await expect(409, "POST", "/sales/channels", "member", { ...mailbox("eleven@acme.example"), defaultFor: [] });
+    assert.match(eleventh.body.error.message, /^You can connect at most 10 mailboxes: remove one you no longer use first$/);
+    assert.equal(await db.collection("sales_channel_accounts").countDocuments({ kind: "email", ownerUserId: "user-member" }), 10);
 
     // The audit log: the kind and which fields changed, never a value; nothing anywhere carries a secret.
     const audits = await db.collection("audit_events").find({ action: /^sales\.channel\./ }).toArray();

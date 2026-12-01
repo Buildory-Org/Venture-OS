@@ -55,7 +55,7 @@ connector, so it applies the same rules itself (share the functions where they c
    10 minutes apart per sender and per mailbox (never like clockwork), and never past `dailyCaps.email`: the rest waits for the next
    working day.
 9a. **The sender's mailbox and domain are protected** (section 5a). A mailbox warms up (5 cold emails a day from the queue at first, 5
-   more after every 5 days it sent on, up to the cap). An address that bounced, was refused or whose domain takes no mail is never
+   more after every 5 days it sent on, up to its own ceiling; several mailboxes rotate, docs/sales-channels.md section 3b). An address that bounced, was refused or whose domain takes no mail is never
    mailed again. Three bounces among a mailbox's last 50 emails pause its queue for three days; the mail server's own push-back pauses
    it too. Nothing goes out automatically from a domain without SPF and DMARC records.
 10. **Stop on reply, and opt-outs at once.** A reply discards the pending follow-up (already so). A reply Claude sorts as opt-out or
@@ -192,7 +192,7 @@ the app sends for it. They need no setting and no key. "Cold" means a first mess
 
 | Rule | What happens | Where |
 |---|---|---|
-| Warm-up limit | The queue sends at most 5 cold emails a day from a mailbox at first, and 5 more after every 5 days the mailbox sent on (counted over the last 30 days), up to the venture's `dailyCaps.email`: 5, 10, 15, 20. The rest waits for the next working day, quietly. Every cold email sent through the app counts (one row per mailbox and day in `sales_mailbox_days`); a person's own "Send now" is counted but never held. | `claimMailboxSlot` in `sendDraftThrough` |
+| Warm-up limit | The queue sends at most 5 cold emails a day from a mailbox at first, and 5 more after every 5 days the mailbox sent on (counted over the last 30 days), up to the mailbox's own ceiling (`settings.dailyLimit`, 25 unless set): 5, 10, 15, 20, 25. The rest waits for the next working day, quietly; with several mailboxes the sends rotate across them (docs/sales-channels.md section 3b). Every cold email sent through the app counts (one row per mailbox and day in `sales_mailbox_days`); a person's own "Send now" is counted but never held. | `claimMailboxSlot` in `sendDraftThrough` |
 | Spacing | 4 to 10 minutes between one mailbox's queued emails, whichever venture they are for (`guard.nextAt`). | the worker |
 | Bad addresses | An address that bounced, that the mail server refused as wrong (a 5xx to RCPT TO with a 5.1.x, 5.2.1 or 5.4.1 status, or none), or whose domain has no mail server is kept in `sales_bad_addresses`. No cold email goes to it again from the app, by hand or from the queue, and none is written for it (the app, Claude's `save_draft` and the autopilot's own writer are refused); the refusal says so and what to do (another address, or send it yourself and mark it sent). An answer to a reply still goes: they wrote from somewhere. | `addressBlocker` in `POST /leads/:id/drafts`, the autopilot's write step, enqueue, and both checks of `sendDraftThrough` |
 | The lead's mail server | Before a queued send the lead's domain is looked up (MX, else an IPv4 or IPv6 address). A definite "no" takes the email out of the queue; a lookup that fails lets it go. | `canReceiveMail` in the worker |

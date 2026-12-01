@@ -6,8 +6,9 @@ import { ChevronDown, Plus, Users, type Icon } from "@/components/ui/icons";
 import { EmptyState } from "@/components/ui/empty-state";
 import { Panel, secondaryClass } from "@/components/studio/primitives";
 import { useStudio } from "@/lib/studio-store";
+import { WorkspaceLink } from "@/components/shell/workspace-link";
 import { isRouteMissing, listChannelAccounts } from "@/lib/sales-channels-api";
-import { canHead, useSalesLoad, writableVentures } from "@/components/sales/draft-shared";
+import { canHead, useSalesLoad, useVentureSettings, writableVentures } from "@/components/sales/draft-shared";
 import { Plug } from "@/components/sales/lead-icons";
 import { ChannelCard } from "@/components/sales/channel-card";
 import { EmailAccountForm } from "@/components/sales/channel-email-form";
@@ -45,6 +46,14 @@ export function ChannelsScreen() {
   const mine = (kind: ChannelKind) => accounts.filter((account) => account.kind === kind && account.ownerUserId === userId);
   const team = accounts.filter((account) => isPersonalKind(account.kind) && account.ownerUserId !== userId);
   const shared = (kind: ChannelKind) => accounts.filter((account) => account.kind === kind);
+  // The outreach pool: cold email rotates across the person's switched-on cold-email mailboxes of a venture. Summed up per venture (the
+  // picked one, or each of theirs under All ventures) once there are two or more, against the venture's daily email limit per person.
+  const myMail = mine("email");
+  const pools = (ventureId ? [ventureId] : [...new Set(myMail.flatMap((account) => account.ventureIds))]).map((id) => {
+    const cold = myMail.filter((account) => account.enabled && account.pool?.cold && account.ventureIds.includes(id));
+    return { ventureId: id, count: cold.length, today: cold.reduce((sum, account) => sum + (account.pool?.limitToday ?? 0), 0) };
+  }).filter((pool) => pool.count >= 2);
+  const poolSettings = useVentureSettings(pools.map((pool) => pool.ventureId));
 
   function openAdd(kind: ChannelKind) {
     const choices = isPersonalKind(kind) ? personalChoices : ventureChoices;
@@ -66,12 +75,19 @@ export function ChannelsScreen() {
   if (!load.data.available) return <Panel><EmptyState variant="card" tone="blue" icon={Plug} title="Channels aren't on this server yet" body="Once the server is updated, you connect your mailbox and the venture's WhatsApp here and send drafts with one click. Until then, send from your own mail app or phone and mark drafts sent in Review." action={{ label: "Open Review", href: "/sales/live/review" }} /></Panel>;
 
   const forVenture = ventureId ? ` for ${ventureName(ventureId)}` : "";
+  const poolNote = pools.length > 0 && <div className="mt-1 space-y-1.5">{pools.map((pool) => {
+    const cap = poolSettings[pool.ventureId]?.dailyCaps.email;
+    return <p key={pool.ventureId} className="text-xs leading-5 text-neutral-600">
+      <span className="tnum">Outreach pool{ventureId ? "" : ` for ${ventureName(pool.ventureId)}`}: {pool.count} mailboxes · up to {pool.today} cold emails today, rotating.</span>
+      {cap !== undefined && cap < pool.today && <span className="block font-semibold text-warning-text">{ventureId ? "Your venture" : ventureName(pool.ventureId)} sends at most <span className="tnum">{cap}</span> emails a day per person: raise it in <WorkspaceLink href={`/sales/live/setup?venture=${encodeURIComponent(pool.ventureId)}`} className="underline underline-offset-2 hover:opacity-80">Sales settings</WorkspaceLink> to use them all.</span>}
+    </p>;
+  })}</div>;
   const learner = personalChoices.length === 0;
   return <>
     {filterRow}
     <Panel className="p-4 sm:p-5">
       <SectionHead icon={Plug} title="My connections" line="Your own work mailbox and LinkedIn profile. You send as yourself, and only you can use them." />
-      <KindGroup kind="email" accounts={mine("email")} userId={userId} onAdd={learner ? undefined : () => openAdd("email")} onEdit={openEdit} onChanged={load.reload}
+      <KindGroup kind="email" accounts={myMail} note={poolNote} userId={userId} onAdd={learner ? undefined : () => openAdd("email")} onEdit={openEdit} onChanged={load.reload}
         empty={learner ? "Learners can read but not connect a mailbox." : `No mailbox${forVenture} yet. Connect your work email to send drafts with one click; replies from leads come back to the Inbox by themselves.`} />
       <KindGroup kind="linkedin" accounts={mine("linkedin")} userId={userId} onAdd={learner ? undefined : () => openAdd("linkedin")} onEdit={openEdit} onChanged={load.reload}
         empty="Optional. You send LinkedIn messages by hand; with your profile here, the app records which profile they went from." />
@@ -105,13 +121,14 @@ function SectionHead({ icon: HeadIcon, title, line }: { icon: Icon; title: strin
   </div>;
 }
 
-function KindGroup({ kind, accounts, userId, empty, onAdd, onEdit, onChanged }: { kind: ChannelKind; accounts: ChannelAccount[]; userId: string; empty: string; onAdd: (() => void) | undefined; onEdit: (account: ChannelAccount) => void; onChanged: () => void }) {
+function KindGroup({ kind, accounts, userId, empty, note, onAdd, onEdit, onChanged }: { kind: ChannelKind; accounts: ChannelAccount[]; userId: string; empty: string; note?: React.ReactNode; onAdd: (() => void) | undefined; onEdit: (account: ChannelAccount) => void; onChanged: () => void }) {
   const name = KIND_NAME[kind];
   return <section aria-label={name.many} className="mt-5">
     <div className="flex min-h-10 flex-wrap items-center justify-between gap-2">
       <h3 className="text-[13px] font-bold text-neutral-800">{name.many}{accounts.length > 0 && <span className="tnum ml-1.5 rounded-md bg-neutral-100 px-1.5 py-0.5 text-[11px] font-semibold text-neutral-500">{accounts.length}</span>}</h3>
       {onAdd && <button type="button" onClick={onAdd} className={secondaryClass}><Plus size={15} aria-hidden="true" />{name.add}</button>}
     </div>
+    {note}
     {accounts.length
       ? <ul className="mt-2 grid items-start gap-3 lg:grid-cols-2">{accounts.map((account) => <ChannelCard key={account.id} account={account} mine={account.ownerUserId === userId} onEdit={onEdit} onChanged={onChanged} />)}</ul>
       : <p className="mt-2 rounded-xl bg-neutral-50 p-3 text-xs leading-5 text-neutral-500">{empty}</p>}

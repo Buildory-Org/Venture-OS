@@ -35,7 +35,20 @@ export const emailAccountSettingsSchema = z.object({
   syncInbox: z.boolean().default(true),
   /** Also save a copy of each sent message in the mailbox's Sent folder (Gmail does this by itself: leave it off there). */
   saveToSent: z.boolean().default(false),
+  /**
+   * Cold email (first messages and follow-ups) may go from this mailbox: it is in the venture's outreach pool and the sends rotate across
+   * the pool (docs/sales-channels.md section 3b). Off for the main domain's mailbox, which then only answers people who wrote.
+   */
+  outreach: z.boolean().default(true),
+  /** The most first messages and follow-ups a day once warmed up (it starts at 5 and climbs by 5 every 5 sending days). */
+  dailyLimit: z.number().int().min(1).max(200).default(25),
+  /** Added under every email sent from this mailbox, plain text (mail providers add their own signature only in their webmail). */
+  signature: z.string().trim().max(1_000).default(""),
+  /** The DKIM selector, when the mail provider uses one the domain check doesn't know (it tries the usual names). */
+  dkimSelector: z.string().trim().max(63).regex(/^[A-Za-z0-9._-]*$/, "letters, digits, dots, dashes and underscores").optional(),
 });
+/** A mailbox's sends left the venture's outreach pool, by default. */
+export const DEFAULT_MAILBOX_DAILY_LIMIT = 25;
 export const whatsappAccountSettingsSchema = z.object({ phoneNumberId: metaIdSchema, businessAccountId: metaIdSchema, displayNumber: z.string().trim().max(40).optional() });
 export const instagramAccountSettingsSchema = z.object({ instagramAccountId: metaIdSchema, username: z.string().trim().max(80).optional() });
 export const linkedinAccountSettingsSchema = z.object({
@@ -92,7 +105,14 @@ export const channelAccountSchema = z.object({
   protection: z.object({
     pausedUntil: isoDateSchema.optional(), pauseKind: z.enum(["bounces", "slow_down", "blocked", "password"]).optional(), pauseNote: z.string().optional(),
     domainNote: z.string().optional(), dayLimit: z.number().int().nonnegative().optional(), dayCap: z.number().int().nonnegative().optional(),
+    /** DKIM wasn't found under the selectors tried (a note only: nothing is held for it). */
+    dkimNote: z.string().optional(),
   }).optional(),
+  /**
+   * A mailbox only: its part in the outreach pool today (`GET /channels`): whether cold email goes from it, the first messages and
+   * follow-ups it sent today, its limit today (the warm-up limit) and its ceiling once warmed up.
+   */
+  pool: z.object({ cold: z.boolean(), sentToday: z.number().int().nonnegative(), limitToday: z.number().int().nonnegative(), ceiling: z.number().int().nonnegative() }).optional(),
   /** True when the person reading may change it (its owner, or for a venture account a head of every venture it serves, or an admin). */
   canManage: z.boolean(),
   createdBy: idSchema, createdAt: isoDateSchema, updatedAt: isoDateSchema,

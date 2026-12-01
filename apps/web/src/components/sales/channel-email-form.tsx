@@ -1,7 +1,7 @@
 "use client";
 import { useEffect, useState } from "react";
 import clsx from "clsx";
-import { channelAccountInputSchema, EMAIL_PROVIDER_PRESETS, emailAccountSettingsSchema, type ChannelAccount } from "@venture-studio/contracts";
+import { channelAccountInputSchema, DEFAULT_MAILBOX_DAILY_LIMIT, EMAIL_PROVIDER_PRESETS, emailAccountSettingsSchema, type ChannelAccount } from "@venture-studio/contracts";
 import { ChevronDown, CircleAlert } from "@/components/ui/icons";
 import { Select } from "@/components/ui/select";
 import { toast } from "@/components/ui/toast";
@@ -13,7 +13,8 @@ import { firstProblem, hintClass, labelClass, SecretField, TextField, Toggle, Ve
 import { firstName } from "./sales-ui";
 
 // Add or change one of the person's own mailboxes: a provider's ready-made server settings, the address, the app password (typed once,
-// never shown again), whether replies are read from the inbox, and the ventures it sends for.
+// never shown again), whether replies are read from the inbox, the ventures it sends for, and its part in the outreach pool (cold email
+// from it or replies only, its daily limit), its signature and, when the domain check needs it, its DKIM selector.
 
 type Security = EmailPreset["smtp"]["security"];
 type Server = { host: string; port: string; security: Security };
@@ -29,6 +30,7 @@ const LABELS: Record<string, string> = {
   label: "The name for this mailbox", address: "Email address", senderName: "Sender name", username: "Login name", password: "App password", ventureIds: "Ventures",
   "smtp.host": "Sending server", "smtp.port": "Sending port", "imap.host": "Reading server", "imap.port": "Reading port",
   "settings.smtp.host": "Sending server", "settings.smtp.port": "Sending port", "settings.imap.host": "Reading server", "settings.imap.port": "Reading port",
+  dailyLimit: "Most cold emails a day", signature: "Signature", dkimSelector: "DKIM selector",
 };
 const toServer = (server: EmailPreset["smtp"]): Server => ({ host: server.host, port: String(server.port), security: server.security });
 const sameSet = (a: readonly string[], b: readonly string[]) => a.length === b.length && a.every((item) => b.includes(item));
@@ -47,12 +49,14 @@ export function EmailAccountForm({ account, choices, initialVentures, initialDef
     address: current?.address ?? "", senderName: current?.senderName ?? userName, username: current && current.username !== current.address ? current.username : "",
     smtp: current ? toServer(current.smtp) : toServer(EMAIL_PROVIDER_PRESETS.gmail.smtp), imap: current ? toServer(current.imap) : toServer(EMAIL_PROVIDER_PRESETS.gmail.imap),
     syncInbox: current?.syncInbox ?? true, saveToSent: current?.saveToSent ?? EMAIL_PROVIDER_PRESETS.gmail.saveToSent,
+    outreach: current?.outreach ?? true, dailyLimit: String(current?.dailyLimit ?? DEFAULT_MAILBOX_DAILY_LIMIT), signature: current?.signature ?? "", dkimSelector: current?.dkimSelector ?? "",
     ventureIds: account?.ventureIds ?? initialVentures, defaultFor: account?.defaultFor ?? initialDefaults,
   }));
   const [form, setForm] = useState(initial);
   const [labelTouched, setLabelTouched] = useState(Boolean(account));
   const [password, setPassword] = useState("");
   const [serverOpen, setServerOpen] = useState(initialProvider === CUSTOM);
+  const [advancedOpen, setAdvancedOpen] = useState(Boolean(current?.dkimSelector));
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const set = <K extends keyof typeof form>(key: K, value: (typeof form)[K]) => { setForm((now) => ({ ...now, [key]: value })); if (error) setError(""); };
@@ -73,13 +77,26 @@ export function EmailAccountForm({ account, choices, initialVentures, initialDef
   async function submit(event: React.FormEvent) {
     event.preventDefault();
     const address = form.address.trim();
+    // The limit only shows while cold email is on; with it off, a half-typed limit keeps the one saved.
+    const typedLimit = Number(form.dailyLimit.trim());
+    const validLimit = Boolean(form.dailyLimit.trim()) && Number.isInteger(typedLimit) && typedLimit >= 1 && typedLimit <= 200;
+    if (form.outreach && !validLimit) { setError("Most cold emails a day is a whole number from 1 to 200."); return; }
+    const dailyLimit = validLimit ? typedLimit : current?.dailyLimit ?? DEFAULT_MAILBOX_DAILY_LIMIT;
+    // The API replaces the whole settings object on a change: every field goes, the new ones too.
+    const dkimSelector = form.dkimSelector.trim();
     const settings = {
       address, senderName: form.senderName.trim(), username: form.username.trim() || address,
       smtp: { host: form.smtp.host.trim(), port: Number(form.smtp.port), security: form.smtp.security }, imap: { host: form.imap.host.trim(), port: Number(form.imap.port), security: form.imap.security },
       syncInbox: form.syncInbox, saveToSent: form.saveToSent,
+      outreach: form.outreach, dailyLimit, signature: form.signature.trim(), ...(dkimSelector ? { dkimSelector } : {}),
     };
     const checked = emailAccountSettingsSchema.safeParse(settings);
-    if (!checked.success) { setError(firstProblem(checked.error, LABELS)); if (checked.error.issues.some((issue) => issue.path[0] === "smtp" || issue.path[0] === "imap" || issue.path[0] === "username")) setServerOpen(true); return; }
+    if (!checked.success) {
+      setError(firstProblem(checked.error, LABELS));
+      if (checked.error.issues.some((issue) => issue.path[0] === "smtp" || issue.path[0] === "imap" || issue.path[0] === "username")) setServerOpen(true);
+      if (checked.error.issues.some((issue) => issue.path[0] === "dkimSelector")) setAdvancedOpen(true);
+      return;
+    }
     if (!form.ventureIds.length) { setError("Pick at least one venture it sends for."); return; }
     setBusy(true); setError("");
     try {
@@ -128,6 +145,13 @@ export function EmailAccountForm({ account, choices, initialVentures, initialDef
       <div className="grid gap-2">
         <Toggle checked={form.syncInbox} onChange={(value) => set("syncInbox", value)} label="Read replies from this inbox" hint="Every few minutes the app reads new mail and files replies from leads. It never deletes, moves or marks anything read. Mail from anyone else stays private." />
         <Toggle checked={form.saveToSent} onChange={(value) => set("saveToSent", value)} label="Save a copy in Sent" hint={form.provider === "gmail" || form.provider === "outlook" ? "Gmail and Outlook keep a copy by themselves, so leave this off." : "So messages sent from the app show up in your Sent folder too."} />
+        <Toggle checked={form.outreach} onChange={(value) => set("outreach", value)} label="Cold email from this mailbox" hint="Turn it off for your main domain's mailbox: it then only answers people who wrote." />
+      </div>
+      {form.outreach && <TextField id="mail-daily-limit" label="Most cold emails a day" type="number" inputMode="numeric" min={1} max={200} step={1} value={form.dailyLimit} onChange={(event) => set("dailyLimit", event.target.value)} className={clsx(inputClass, "sm:!w-40")} hint="It starts at 5 a day and climbs by 5 every 5 sending days up to this." />}
+      <div>
+        <label htmlFor="mail-signature" className={labelClass}>Signature</label>
+        <textarea id="mail-signature" name="mail-signature" rows={4} maxLength={1000} value={form.signature} onChange={(event) => set("signature", event.target.value)} placeholder={`${form.senderName || "Your name"}\nYour role, company`} className={clsx(inputClass, "min-h-24 resize-y py-2.5 leading-6")} />
+        <p className={hintClass}>Added under every email sent from this mailbox. Your webmail&apos;s own signature isn&apos;t added to emails sent from the app.</p>
       </div>
       <div className="rounded-xl border border-neutral-200">
         <button type="button" aria-expanded={serverOpen} aria-controls="mail-servers" onClick={() => setServerOpen(!serverOpen)} className="flex min-h-11 w-full items-center gap-2 rounded-xl px-3 text-left text-[13px] font-semibold text-neutral-700 transition-colors duration-150 hover:bg-neutral-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary-600">
@@ -137,6 +161,14 @@ export function EmailAccountForm({ account, choices, initialVentures, initialDef
           <TextField id="mail-username" label="Login name" autoComplete="off" spellCheck={false} maxLength={320} value={form.username} onChange={(event) => set("username", event.target.value)} placeholder={form.address || "Usually your email address"} hint="Leave it empty to sign in with the email address." />
           <ServerFields id="smtp" title="Sending (SMTP)" server={form.smtp} onChange={(change) => setServer("smtp", change)} />
           <ServerFields id="imap" title="Reading replies (IMAP)" server={form.imap} onChange={(change) => setServer("imap", change)} />
+        </div>}
+      </div>
+      <div className="rounded-xl border border-neutral-200">
+        <button type="button" aria-expanded={advancedOpen} aria-controls="mail-advanced" onClick={() => setAdvancedOpen(!advancedOpen)} className="flex min-h-11 w-full items-center gap-2 rounded-xl px-3 text-left text-[13px] font-semibold text-neutral-700 transition-colors duration-150 hover:bg-neutral-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary-600">
+          <span className="min-w-0 flex-1">Advanced{form.dkimSelector.trim() && <span className="font-normal text-neutral-500"> · DKIM selector {form.dkimSelector.trim()}</span>}</span><ChevronDown size={15} aria-hidden="true" className={clsx("shrink-0 text-neutral-400 transition-transform duration-150", advancedOpen && "rotate-180")} />
+        </button>
+        {advancedOpen && <div id="mail-advanced" className="vso-fade-enter border-t border-neutral-100 p-3">
+          <TextField id="mail-dkim" label="DKIM selector (optional)" autoComplete="off" spellCheck={false} maxLength={63} value={form.dkimSelector} onChange={(event) => set("dkimSelector", event.target.value)} placeholder="hostingermail-a" hint="Only if the domain check can't find DKIM: your provider shows the name, e.g. hostingermail-a." />
         </div>}
       </div>
       <Notice tone="error" message={error} onDismiss={() => setError("")} />

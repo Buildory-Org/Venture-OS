@@ -4,7 +4,8 @@ import { AUTOPILOT_STEPS, autopilotStatusSchema, type AutopilotSettings, type Au
 import type { AppDb, AppDocument } from "../../db.js";
 import { actorFor } from "../../middleware.js";
 import { canWriteIn, isHeadOf, type Actor } from "../access.js";
-import { ACCOUNTS, canUseAccount, chooseSendAccount, type ChannelEnv } from "../channels/accounts.js";
+import { ACCOUNTS, canUseAccount, type ChannelEnv } from "../channels/accounts.js";
+import { coldAllowed } from "../channels/pool.js";
 import { guardOf, pauseWords, recordsProblem } from "../channels/mailbox-guard.js";
 import { needsPersonApproval } from "../drafts.js";
 import { usableOffers } from "../offers.js";
@@ -82,13 +83,16 @@ export async function autopilotBlockers(db: AppDb, env: AutopilotEnv, workspaceI
     else if (!finderReady) blockers.push({ step: "find", text: "Company search has no key: an admin adds one in Sales settings." });
   }
   if (settings.send !== "by_hand" && "actor" in who && !mailboxReady) blockers.push({ step: "send", text: `${who.name} has no mailbox connected: connect one in Channels.` });
-  // The sender protection (channels/mailbox-guard.ts) on the mailbox the queue would pick: a pause, and for automatic sending the domain's records.
-  const mailbox = settings.send !== "by_hand" ? chooseSendAccount(mailboxes, ventureId) : undefined;
-  if (mailbox) {
-    const paused = pauseWords(mailbox, new Date());
-    if (paused) partial.push({ step: "send", text: paused });
-    const records = settings.send === "automatic" ? recordsProblem(mailbox, guardOf(mailbox).dns) : undefined;
-    if (records) partial.push({ step: "send", text: `Automatic sending waits: ${records}.` });
+  // The outreach pool (channels/pool.ts): the mailboxes cold email goes from, and the sender protection on them (channels/mailbox-guard.ts).
+  // Sending stops only when every mailbox of the pool is paused, or (automatic) none has its domain's records; one paused mailbox is a note.
+  const pool = settings.send !== "by_hand" ? mailboxes.filter(coldAllowed) : [];
+  if (settings.send !== "by_hand" && "actor" in who && mailboxReady && !pool.length) blockers.push({ step: "send", text: `None of ${who.name}'s mailboxes for this venture sends cold email: turn on Cold email for one in Channels.` });
+  const now = new Date();
+  const pausedOnes = pool.filter((mailbox) => pauseWords(mailbox, now));
+  for (const mailbox of pausedOnes.slice(0, 3)) partial.push({ step: "send", text: pool.length > 1 ? `${String(mailbox.label || "A mailbox")}: ${pauseWords(mailbox, now)!} The others keep sending.` : pauseWords(mailbox, now)! });
+  if (settings.send === "automatic" && pool.length) {
+    const problems = pool.map((mailbox) => recordsProblem(mailbox, guardOf(mailbox).dns));
+    if (problems.every(Boolean)) partial.push({ step: "send", text: `Automatic sending waits: ${problems[0]!}.` });
   }
   if (day) {
     const cap = callBudget(settings.dailyLeadLimit);

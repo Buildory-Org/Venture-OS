@@ -73,7 +73,7 @@ export function requestContext(req: Request, res: Response, next: NextFunction):
   req.mcpScopes = internalScopes(req.headers);
   res.setHeader("x-request-id", req.id);
   const startedAt = Date.now();
-  res.on("finish", () => console.info(JSON.stringify({ level: "info", requestId: req.id, method: req.method, path: req.path.replace(/\/local-objects\/[^/]+/i, "/local-objects/[redacted]").replace(/\/calendar\/feed\/[^/]+/i, "/calendar/feed/[redacted]"), status: res.statusCode, durationMs: Date.now() - startedAt })));
+  res.on("finish", () => console.info(JSON.stringify({ level: "info", requestId: req.id, method: req.method, path: req.path.replace(/\/local-objects\/[^/]+/i, "/local-objects/[redacted]").replace(/\/calendar\/feed\/[^/]+/i, "/calendar/feed/[redacted]").replace(/^(\/v1)?\/o\/[^/]+$/i, "$1/o/[redacted]"), status: res.statusCode, durationMs: Date.now() - startedAt })));
   next();
 }
 

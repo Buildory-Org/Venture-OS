@@ -293,17 +293,35 @@ const htmlOf = (text: string) => escapeHtml(text.replace(/\r\n?/g, "\n"))
   .replace(/\n/g, "<br>\n");
 
 /**
- * The message as it goes out: from the person's name and address, plain text with the mailbox's signature, links never rewritten. With
- * open tracking on (`trackUrl`) it also carries an HTML part, the same text, and a 1-pixel picture.
+ * The text with the venture's opt-out line and postal address under it (a cold email, section 3d). Not twice: a text that already has it
+ * (a person pasted it, above or below the signature) stays as it is.
  */
-export async function buildMessage(settings: Pick<EmailSettings, "address" | "senderName" | "signature">, request: Pick<SendRequest, "to" | "toName" | "subject" | "body" | "inReplyTo" | "idempotencyKey" | "trackUrl">, now = new Date()): Promise<{ raw: Buffer; messageId: string; threadKey: string }> {
+export function withFooter(text: string, footer: string | undefined): string {
+  const end = (footer ?? "").replace(/\r\n?/g, "\n").trim();
+  if (!end) return text;
+  const flat = (value: string) => value.replace(/\s+/g, " ").trim().toLowerCase();
+  if (flat(text).includes(flat(end))) return text.replace(/\s+$/, "");
+  return `${text.replace(/\s+$/, "")}\n\n${end}`;
+}
+
+/** The List-Unsubscribe header's value for a mailto: address (asks for an email with the subject "unsubscribe"). */
+export const unsubscribeHeader = (address: string) => `<mailto:${address}?subject=unsubscribe>`;
+
+/**
+ * The message as it goes out: from the person's name and address, plain text with the mailbox's signature (and, for a first message or
+ * follow-up, the opt-out line and postal address, plus a List-Unsubscribe header), links never rewritten. With open tracking on
+ * (`trackUrl`) it also carries an HTML part, the same text, and a 1-pixel picture.
+ */
+export async function buildMessage(settings: Pick<EmailSettings, "address" | "senderName" | "signature">, request: Pick<SendRequest, "to" | "toName" | "subject" | "body" | "inReplyTo" | "idempotencyKey" | "trackUrl" | "footer" | "unsubscribe">, now = new Date()): Promise<{ raw: Buffer; messageId: string; threadKey: string }> {
   const messageId = emailMessageId(settings.address, request.idempotencyKey);
   const replyTo = request.inReplyTo?.externalId;
   const references = [...new Set([request.inReplyTo?.threadKey, ...(request.inReplyTo?.references ?? []), replyTo].filter((value): value is string => typeof value === "string" && value.length > 0))];
+  const text = withFooter(withSignature(request.body, settings.signature), request.footer);
   const composer = new MailComposer({
     from: { name: settings.senderName, address: settings.address }, to: request.toName ? { name: request.toName, address: request.to } : request.to,
-    subject: request.subject ?? "", text: withSignature(request.body, settings.signature), messageId, date: now, ...(replyTo ? { inReplyTo: replyTo } : {}), ...(references.length ? { references } : {}),
-    ...(request.trackUrl ? { html: `<div style="font-family:Arial,Helvetica,sans-serif;font-size:14px;line-height:1.5">${htmlOf(withSignature(request.body, settings.signature))}</div><img src="${escapeHtml(request.trackUrl)}" width="1" height="1" alt="" style="display:block;width:1px;height:1px;border:0">` } : {}),
+    subject: request.subject ?? "", text, messageId, date: now, ...(replyTo ? { inReplyTo: replyTo } : {}), ...(references.length ? { references } : {}),
+    ...(request.trackUrl ? { html: `<div style="font-family:Arial,Helvetica,sans-serif;font-size:14px;line-height:1.5">${htmlOf(text)}</div><img src="${escapeHtml(request.trackUrl)}" width="1" height="1" alt="" style="display:block;width:1px;height:1px;border:0">` } : {}),
+    ...(request.unsubscribe ? { headers: { "List-Unsubscribe": unsubscribeHeader(request.unsubscribe) } } : {}),
     disableFileAccess: true, disableUrlAccess: true,
   });
   const raw = await composer.compile().build();

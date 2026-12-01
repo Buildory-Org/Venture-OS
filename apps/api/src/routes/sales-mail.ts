@@ -2,7 +2,7 @@ import { Router, type Response } from "express";
 import { pipeline } from "node:stream/promises";
 import type { z } from "zod";
 import {
-  MAIL_ATTACHMENT_LIMIT_BYTES, MAIL_PART_PATTERN, activityInputSchema, placeholderIn, idSchema, mailFlagInputSchema, mailFolderQuerySchema, mailListQuerySchema, mailMoveInputSchema, mailSendInputSchema,
+  MAIL_ATTACHMENT_LIMIT_BYTES, MAIL_PART_PATTERN, activityInputSchema, addressMissing, coldEmailFooter, placeholderIn, idSchema, mailFlagInputSchema, mailFolderQuerySchema, mailListQuerySchema, mailMoveInputSchema, mailSendInputSchema,
   type MailAccount, type MailMessage, type MailRow, type MailSendResult,
 } from "@venture-studio/contracts";
 import type { ParsedMail } from "mailparser";
@@ -16,16 +16,20 @@ import {
   MAILBOX_DOWNLOAD_MS, addFlag, addressList, cleanHtml, composeMail, downloadPart, forwardBlock, forwardedFiles, idsIn, listFolders, listMessages, moveMessage, readMessage,
   replyQuote, sendKey, sendRaw, setFlags, textOf, withMailbox, type OutgoingFile,
 } from "../sales/channels/email/mailbox.js";
-import { saveToSent, settingsOf, smtpFailure, SmtpStepError, withSignature } from "../sales/channels/email/provider.js";
+import { saveToSent, settingsOf, smtpFailure, SmtpStepError, withFooter, withSignature } from "../sales/channels/email/provider.js";
+import { NO_POSTAL_ADDRESS } from "../sales/channels/dispatch.js";
 import { ceilingOf, coldAllowed } from "../sales/channels/pool.js";
 import { BAD_ADDRESSES, claimMailboxSlot } from "../sales/channels/mailbox-guard.js";
 import { auditSales, salesCtx, settingsFor, type SalesCtx } from "../sales/ctx.js";
 import { applyActivity, claimSendSlot, loadLead, markHandled, requireLeadEditor, suppressedBy } from "../sales/leads.js";
+import { normalizeStage } from "../sales/rules.js";
 import { calendarOf } from "../sales/settings.js";
 import { isSharedDomain, normalizeEmail, suppressionKey } from "../sales/suppression.js";
 
 const ok = (data: unknown) => ({ ok: true, data });
 const SENDS = "sales_mail_sends";
+/** A lead in these stages hasn't answered us yet: mail to them is cold, and carries the opt-out line and postal address. */
+const COLD_STAGES = new Set(["identified", "researched", "approved_for_contact", "contacted"]);
 /** Messages one person may send from the Mail page in a minute. */
 const SENDS_PER_MINUTE = 20;
 /** How long the mail server may take to accept one message. */
@@ -73,7 +77,7 @@ export function salesMailRoutes(database: Database, config: AppConfig): Router {
     const keys = new Map<string, string>();
     for (const address of addresses) { const key = emailKey(address); if (key) keys.set(address, key); }
     if (!ventureIds.length || !keys.size) return new Map();
-    const rows = await db.collection("opportunities").find({ workspaceId: ctx.workspaceId, ventureId: { $in: ventureIds }, deletedAt: null, suppressKeys: { $in: [...new Set(keys.values())] } }, { projection: { _id: 1, companyName: 1, ventureId: 1, suppressKeys: 1 }, limit: 500 }).toArray();
+    const rows = await db.collection("opportunities").find({ workspaceId: ctx.workspaceId, ventureId: { $in: ventureIds }, deletedAt: null, suppressKeys: { $in: [...new Set(keys.values())] } }, { projection: { _id: 1, companyName: 1, ventureId: 1, stage: 1, country: 1, region: 1, city: 1, suppressKeys: 1 }, limit: 500 }).toArray();
     const found = new Map<string, AppDocument>();
     for (const [address, key] of keys) {
       const matches = rows.filter((row) => Array.isArray(row.suppressKeys) && row.suppressKeys.includes(key));
@@ -256,19 +260,30 @@ export function salesMailRoutes(database: Database, config: AppConfig): Router {
         const bad = await db.collection(BAD_ADDRESSES).findOne({ _id: `${ctx.workspaceId}:${normalizeEmail(address) ?? address}` as never });
         if (bad) throw new AppError(409, "CONFLICT", `${address} ${bad.kind === "no_mail_server" ? "can't receive mail" : bad.kind === "refused" ? "was refused by its mail server before" : "bounced before"}, so the app won't email it again: check the address on ${String(toLeads.get(address)?.companyName ?? "the lead")}`);
       }
+      // Cold outreach (a lead who hasn't answered us yet) also carries the venture's opt-out line (and postal address, when it has one)
+      // under the signature, and a List-Unsubscribe header to this mailbox (docs/sales-channels.md section 3d): to a lead in the US or Canada,
+      // or whose country isn't written down, it doesn't go while the venture has no address. Mail to a lead in conversation, or a client, is
+      // a conversation, never a cold email.
+      const firstLead = [...toLeads.values()][0];
+      const ventureSettings = firstLead ? await settingsFor(ctx, String(firstLead.ventureId)) : undefined;
+      let footer: string | undefined;
+      for (const lead of toLeads.values()) {
+        if (!COLD_STAGES.has(normalizeStage(lead.stage))) continue;
+        const leadSettings = await settingsFor(ctx, String(lead.ventureId));
+        if (addressMissing(leadSettings, lead, "email")) throw new AppError(409, "CONFLICT", `${String(lead.companyName ?? "This lead")} hasn't answered yet, so this is a cold email: ${NO_POSTAL_ADDRESS.charAt(0).toLowerCase()}${NO_POSTAL_ADDRESS.slice(1)}`);
+        footer ??= coldEmailFooter(leadSettings);
+      }
       const counted = new Set<string>();
       for (const lead of toLeads.values()) {
         if (counted.has(String(lead._id))) continue;
         counted.add(String(lead._id));
         releases.push(await claimSendSlot(ctx, String(lead.ventureId), "email", now));
       }
-      const firstLead = [...toLeads.values()][0];
-      if (firstLead) {
-        const ventureSettings = await settingsFor(ctx, String(firstLead.ventureId));
+      if (ventureSettings) {
         releases.push(await claimMailboxSlot(db, account, { cap: ceilingOf(account), cal: calendarOf(ventureSettings), now, enforce: false }));
       }
       // The mailbox's signature goes under the person's text, above the quoted message.
-      let text = withSignature(input.body.replace(/\r\n?/g, "\n"), settings.signature);
+      let text = withFooter(withSignature(input.body.replace(/\r\n?/g, "\n"), settings.signature), footer);
       if (source && replying) text = `${text}\n\n${replyQuote(source.mail, input.timezone)}`;
       if (source && input.mode === "forward") text = `${text}\n\n${forwardBlock(source.mail, input.timezone)}`;
       let files = uploads;
@@ -277,7 +292,7 @@ export function salesMailRoutes(database: Database, config: AppConfig): Router {
         if (source.truncated || forwarded.reduce((sum, file) => sum + file.content.length, 0) + uploads.reduce((sum, file) => sum + file.content.length, 0) > FILES_MAX_BYTES) warnings.push("The forwarded message's attachments were too big to send with it: they were left out");
         else files = [...uploads, ...forwarded];
       }
-      const composed = await composeMail(settings, { to, cc, subject: input.subject, text, answering: source && replying ? source.mail : undefined, files });
+      const composed = await composeMail(settings, { to, cc, subject: input.subject, text, answering: source && replying ? source.mail : undefined, files, unsubscribe: footer ? settings.address : undefined });
 
       let state: "sent" | "uncertain" = "sent";
       let refused: string[] = [];

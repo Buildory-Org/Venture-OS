@@ -1,14 +1,18 @@
 import { z } from "zod";
-import { BRAIN_KINDS, CALL_OUTCOMES, DRAFT_STATUSES, EXIT_STAGES, LEGACY_STAGE_MAP, PRE_CONTACT_STAGES, REPLY_TYPES, SALES_STAGES, VERSIONED_DRAFT_PURPOSES, WON_STAGES, currencyCodeSchema, playInputSchema } from "@venture-studio/contracts";
+import { BRAIN_KINDS, CALL_OUTCOMES, DRAFT_STATUSES, EXIT_STAGES, LEGACY_STAGE_MAP, PRE_CONTACT_STAGES, REPLY_TYPES, SALES_STAGES, VERSIONED_DRAFT_PURPOSES, WON_STAGES, addressMissing, currencyCodeSchema, leadMarket, playInputSchema } from "@venture-studio/contracts";
 import { clean, clip, compact, localTime, ToolError, validTimeZone } from "./format.js";
 import { id, type Look, once, READ_ONLY, type Register, requestIdField, timezoneField, type ToolContext, writes } from "./kit.js";
 import { LEGACY_BRAIN_KINDS } from "../sales/offers.js";
 import { CHANNEL_WORDS, PURPOSE_WORDS, channelWithArticle, firstMessageStillDue, isOpenDraft, isWhatsappDecided } from "../sales/drafts.js";
 import { PRICE_IN_TEXT, linkProblem } from "../sales/message-rules.js";
+import { LINKEDIN_PERSON } from "../sales/autopilot/write.js";
 import { cityKey, sameCity } from "../sales/suppression.js";
 import { APP_REVIEWS, ASK_CLAUDE, FULL_RUN_PROMPT, type CityCount, guided, settingsLine, startNext, startSay, theBatch, viewHint, waitingLine } from "./sales-guided.js";
 import { newSession, requireSession, salesApi, sessionField, sessionModeOf } from "./sales-session.js";
 import { offerBook, offerLine, offerNameField, usable, type OfferRow } from "./tools-offers.js";
+
+/** What the address check says about an email (reach/address-check.ts), as get_lead shows it: only "seen on its page" and "a person confirmed it" are sent automatically. */
+const CHECK_WORDS: Record<string, string> = { seen: "seen on its page", person: "a person confirmed it", worked: "it worked before (they wrote from it, or our email didn't bounce)", not_found: "NOT on the page it came from: may be a guess, don't write to it", unreadable: "its page couldn't be read" };
 
 // Sales (Dealflow) tools: Claude researches and judges leads, writes drafts, reviews drafts in a separate session, logs what happened,
 // and proposes plays and brain changes. Every lead belongs to one offer (docs/sales-offers.md): Claude judges it and writes to it with that
@@ -157,7 +161,7 @@ const RULES = [
   "Every lead belongs to one offer: read that offer's approved packet (get_offer) before judging or writing, and the venture's shared notes (get_brain). Proposals and drafts are never rules. Never mix ventures, or offers, in one batch.",
   "Evidence or nothing: every claim needs a verbatim quote and the URL it came from. Write 'none seen' rather than guess.",
   "Nothing is sent from here. A person sends from their own mail or phone and marks it sent in the app. Approvals (plays, brain items, drafts) and verdict overrides are the app's, not yours.",
-  "Contacts are business routes the company publishes itself. Never guess an email or use a personal number.",
+  "Contacts are business routes the company publishes itself. Never guess an email or use a personal number. The app checks each email against the page you name (sourceUrl) and only sends proven ones automatically.",
   "Finish with one plain next step the person can answer with yes, a number or a few words.",
 ];
 
@@ -506,7 +510,19 @@ export function registerSalesTools(tool: Register, ctx: ToolContext, look: Look)
     const firstOpen = (detail.drafts as any[]).filter((draft) => draft.purpose === "first_touch" && draft.channel !== "call_opener" && isOpenDraft(draft));
     const whatsappVersionOpen = Boolean(lead.whatsappOptIn) && decision === "recommend" && !lead.needsYou && firstOpen.some((draft) => draft.channel === "email") && !firstOpen.some((draft) => draft.channel === "whatsapp") && !(detail.drafts as any[]).some((draft) => (draft.purpose === "first_touch" && draft.status === "sent") || isWhatsappDecided(draft)) && firstMessageStillDue(lead.stage, detail.activities as any[]);
     // ...and only where the venture writes on WhatsApp at all (its sales settings), read only when the rest already says so.
-    const whatsappVersionDue = whatsappVersionOpen && (await api<any>("GET", `/settings?ventureId=${enc(String(lead.ventureId))}`).catch(() => undefined))?.allowedChannels?.includes("whatsapp") === true;
+    // The venture's settings, read only when a message may be written (a WhatsApp version, or a first message or follow-up to come).
+    const writing = whatsappVersionOpen || (decision === "recommend" && !lead.needsYou && (preContact || lead.stage === "contacted"));
+    const settings = writing ? await api<any>("GET", `/settings?ventureId=${enc(String(lead.ventureId))}`).catch(() => undefined) : undefined;
+    const whatsappVersionDue = whatsappVersionOpen && settings?.allowedChannels?.includes("whatsapp") === true;
+    // US and Canadian law ask a sales email for the business's postal address (Canada's also an Instagram or LinkedIn message): with none
+    // set, say where the first message can go instead (docs/sales-channels.md section 3d).
+    const routeKinds = new Set((lead.contactRoutes as any[] | undefined ?? []).map((route) => String(route.kind)));
+    // A LinkedIn company page can't be messaged: only a person's profile counts.
+    const dmKinds = ["instagram", "linkedin"].filter((kind) => settings?.allowedChannels?.includes(kind) && (lead.contactRoutes as any[] | undefined ?? []).some((route) => route.kind === kind && (kind !== "linkedin" || LINKEDIN_PERSON.test(String(route.value ?? "").trim()))));
+    const addressRule = !settings ? undefined
+      : addressMissing(settings, lead, "message") ? `${company} is in Canada and the venture has no postal address yet: Canadian law asks every sales email and Instagram or LinkedIn message for one. Write nothing to it until a person adds the address in Sales settings.`
+        : addressMissing(settings, lead, "email") && routeKinds.has("email") ? `Email to ${company} waits for the venture's postal address (US and Canadian law ask every sales email for one${leadMarket(lead) === "unknown" ? "; its country isn't written down, so it counts as US or Canada: if you saw where it is, set its country with update_lead" : ""}). ${dmKinds.length ? `Write the first message as ${dmKinds.map((kind) => kind === "instagram" ? "an Instagram" : "a LinkedIn").join(" or ")} message instead: a person sends it by hand.` : "It has no Instagram or LinkedIn profile the venture uses: leave it until the address is set."}`
+          : undefined;
     const next = lead.doNotContact ? ["This company must not be contacted: pick another lead", "Find new companies", "Open it in the app"]
       : waitingReply ? [`Draft an answer to ${company}'s reply`, "Read their message again", "Open it in the app"]
         : !decision ? [`Research and judge ${company}`, "Open it in the app", "Pick the next lead"]
@@ -525,7 +541,8 @@ export function registerSalesTools(tool: Register, ctx: ToolContext, look: Look)
         doNotContact: lead.doNotContact || undefined, whatsappOptIn: lead.whatsappOptIn ? `yes (${String(lead.whatsappOptIn.how).replaceAll("_", " ")})` : "no",
         nextAction: clip(lead.nextAction, 200), nextActionAt: localTime(lead.nextActionAt, tz), followUpDueAt: localTime(lead.followUpDueAt, tz), lastTouchAt: localTime(lead.lastTouchAt, tz), wonAt: localTime(lead.wonAt, tz), playId: lead.playId,
       }),
-      contactRoutes: (lead.contactRoutes as any[] | undefined)?.map((route) => compact({ kind: route.kind, value: clip(route.value, 200), label: clip(route.label, 80), sourceUrl: route.sourceUrl, publishedByCompany: route.publishedByCompany === false ? false : undefined })),
+      contactRoutes: (lead.contactRoutes as any[] | undefined)?.map((route) => compact({ kind: route.kind, value: clip(route.value, 200), label: clip(route.label, 80), sourceUrl: route.sourceUrl, publishedByCompany: route.publishedByCompany === false ? false : undefined, ...(route.kind === "email" ? { checked: CHECK_WORDS[String(route.check?.state ?? "")] ?? "not checked yet" } : {}) })),
+      addressRule,
       verdicts: await Promise.all((detail.verdicts as any[]).slice(0, 3).map((verdict) => verdictView(verdict, tz))),
       drafts: (detail.drafts as any[]).filter((draft) => draft.status !== "discarded").slice(0, 6).map((draft) => draftView(draft, tz, sessionId)),
       timeline: (detail.activities as any[]).slice(0, 12).map((activity) => activityView(activity, tz)),
@@ -719,7 +736,7 @@ export function registerSalesTools(tool: Register, ctx: ToolContext, look: Look)
 
   tool("save_draft", "sales:write", {
     title: "Save draft", annotations: writes(false),
-    description: "Write a message for a person to send (you never send anything). Name the lead by company. Only for a lead whose latest verdict is recommend, or to answer a reply the lead sent (purpose reply: it answers their latest message unless you give inReplyTo). Write with the lead's offer packet (get_offer): its message rules, approved claims and proof words, never a claim to avoid. Open only with the verdict's quoted signal; ask a question, don't tell them they have a problem; say what we do in one plain sentence; use only the offer's approved proof words; no price; no links except one wa.me link line at the end of an email; exactly one call to action; keep to the channel's length. WhatsApp only when the lead has opted in. When the lead opted in to WhatsApp, also write a WhatsApp version of the first message (the offer's WhatsApp rules: short, plain text, the language the offer says), so the person can choose; sending one closes the other. A WhatsApp first message a person vetoed or discarded means they decided against WhatsApp for that lead: write none unless they ask you for one again in this conversation (then whatsappAskedByPerson: true). A lead has one waiting draft per channel for its first message and for its follow-up, and one waiting reply per message of theirs: change a waiting one with revise_draft instead of writing a second. The draft goes to review: a different Claude conversation must review it, so do not review it yourself. A closed lead, a lead waiting for a person's decision, and a lead on the do-not-contact list get no draft. For many leads at once use save_drafts.",
+    description: "Write a message for a person to send (you never send anything). Name the lead by company. Only for a lead whose latest verdict is recommend, or to answer a reply the lead sent (purpose reply: it answers their latest message unless you give inReplyTo). Write with the lead's offer packet (get_offer): its message rules, approved claims and proof words, never a claim to avoid. Open only with the verdict's quoted signal; ask a question, don't tell them they have a problem; say what we do in one plain sentence; use only the offer's approved proof words; no price; no links except one wa.me link line at the end of an email; exactly one call to action; keep to the channel's length. WhatsApp only when the lead has opted in. When get_lead says the lead's email waits for the postal address (a lead in the US or Canada, or of unknown country, while the venture has none), write an Instagram message (or a LinkedIn one, to a person's linkedin.com/in/ profile, never a company page) instead: short, no subject, no links or @handles, a LinkedIn note under 200 characters; a person sends it by hand. When the lead opted in to WhatsApp, also write a WhatsApp version of the first message (the offer's WhatsApp rules: short, plain text, the language the offer says), so the person can choose; sending one closes the other. A WhatsApp first message a person vetoed or discarded means they decided against WhatsApp for that lead: write none unless they ask you for one again in this conversation (then whatsappAskedByPerson: true). A lead has one waiting draft per channel for its first message and for its follow-up, and one waiting reply per message of theirs: change a waiting one with revise_draft instead of writing a second. The draft goes to review: a different Claude conversation must review it, so do not review it yourself. A closed lead, a lead waiting for a person's decision, and a lead on the do-not-contact list get no draft. For many leads at once use save_drafts.",
     inputSchema: z.object({ ...leadRef, sessionId: sessionField, ...draftFields.shape, requestId: optionalRequestId }),
   }, async ({ requestId, ...input }) => {
     await requireSession(ctx, input.sessionId, "work");
@@ -925,7 +942,7 @@ export function registerSalesTools(tool: Register, ctx: ToolContext, look: Look)
     city: z.string().trim().max(120).optional(), region: z.string().trim().max(120).optional(), country: z.string().trim().max(80).optional(), category: z.string().trim().max(200).optional(),
     source: z.string().trim().min(3).max(500).describe("Where you found the company: the page URL or the listing's name"),
     observedSignal: z.string().trim().max(2_000).optional().describe("What on their own pages suggests they need the offer, in their words"), contactName: z.string().trim().max(200).optional(),
-    contactRoutes: z.array(route).max(10).default([]).describe("Only routes the company publishes itself (its own site or an official listing): business emails, phones, WhatsApp numbers, contact forms. No personal social profiles."),
+    contactRoutes: z.array(route).max(10).default([]).describe("Only routes the company publishes itself (its own site or an official listing): business emails, phones, WhatsApp numbers, contact forms, and the Instagram or LinkedIn profile the company links from its own pages. Each with sourceUrl, the page it is on: the app checks every email against that page. Never a profile found anywhere else."),
   });
   const baseName = (name: string) => name.toLowerCase().replace(/&/g, " and ").replace(/\b(pvt|private|ltd|limited|llp|inc|co|company|corp|the)\b\.?/g, " ").replace(/[^a-z0-9]+/g, " ").trim();
   const domainOf = (site: unknown) => {

@@ -1,7 +1,7 @@
 import { z } from "zod";
 import {
   activityInputSchema, activityReplyTypeInputSchema, activitySchema, brainItemInputSchema, brainItemSchema, brainItemUpdateSchema, deliveryWorkInputSchema, draftInputSchema, draftReviewInputSchema, draftSchema,
-  draftSendInputSchema, draftUpdateSchema, draftVetoInputSchema, draftWithLeadSchema, findRunInputSchema, findRunSchema, inboxItemSchema, leadDetailSchema, leadFacetsQuerySchema, leadFacetsSchema, leadListQuerySchema, leadListSchema, pipelineValueQuerySchema, pipelineValueSchema,
+  draftSendInputSchema, draftUpdateSchema, draftVetoInputSchema, draftWithLeadSchema, findRunInputSchema, handSendsSchema, findRunSchema, inboxItemSchema, leadDetailSchema, leadFacetsQuerySchema, leadFacetsSchema, leadListQuerySchema, leadListSchema, pipelineValueQuerySchema, pipelineValueSchema,
   opportunityInputSchema, opportunitySchema, playInputSchema, playSchema, playUpdateSchema, salesOverviewSchema, successEnvelope, suppressionInputSchema, suppressionSchema,
   updateOpportunitySchema, verdictOverrideInputSchema, verdictSchema, taskSchema, whatsappOptInInputSchema,
 } from "@venture-studio/contracts";
@@ -74,6 +74,21 @@ export async function createLead(input: z.input<typeof opportunityInputSchema>) 
 }
 export async function updateLead(leadId: string, input: z.input<typeof updateOpportunitySchema>) {
   return successEnvelope(opportunitySchema).parse(await request(`/v1/sales/leads/${id(leadId)}`, patch(updateOpportunitySchema.parse(input)))).data;
+}
+/** Open leads with a YouTube channel and no email yet: a person copies the business email YouTube shows after "View email address". */
+export const youtubeWaitingSchema = z.object({ leadId: z.string(), companyName: z.string(), contactName: z.string(), ventureId: z.string(), ownerId: z.string(), stage: z.string(), channelUrl: z.string(), aboutUrl: z.string() });
+export type YoutubeWaiting = z.infer<typeof youtubeWaitingSchema>;
+export async function listYoutubeWaiting(ventureId?: string) {
+  return successEnvelope(z.array(youtubeWaitingSchema)).parse(await request(`/v1/sales/reach/youtube${ventureId ? `?ventureId=${encodeURIComponent(ventureId)}` : ""}`)).data;
+}
+/** Send by hand: the Instagram and LinkedIn messages ready for this person to send from their phone, with today's counts per venture. */
+export async function listHandSends(ventureId?: string) {
+  return successEnvelope(handSendsSchema).parse(await request(`/v1/sales/hand-sends${ventureId ? `?ventureId=${encodeURIComponent(ventureId)}` : ""}`)).data;
+}
+export type HandSends = z.infer<typeof handSendsSchema>;
+/** "It's theirs": a person vouches for one of the lead's email addresses, so the send queue may mail it (reach/address-check.ts). */
+export async function confirmLeadAddress(leadId: string, value: string) {
+  return successEnvelope(opportunitySchema).parse(await request(`/v1/sales/leads/${id(leadId)}/routes/confirm`, json({ value }))).data;
 }
 export async function deleteLead(leadId: string) {
   await request(`/v1/sales/leads/${id(leadId)}`, { method: "DELETE" });

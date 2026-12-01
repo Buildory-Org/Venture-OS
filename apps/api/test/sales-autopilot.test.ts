@@ -18,7 +18,7 @@ import type { AskQuestion, AutopilotModel } from "../src/sales/autopilot/model.j
 import { DATA_RULE, dataBlock } from "../src/sales/autopilot/prompt.js";
 import { autopilotEnabled, createAutopilot } from "../src/sales/autopilot/runner.js";
 import { buildStatus } from "../src/sales/autopilot/status.js";
-import { checkMessage } from "../src/sales/autopilot/write.js";
+import { checkMessage, hasRouteFor } from "../src/sales/autopilot/write.js";
 import { useProviderForTests } from "../src/sales/channels/provider.js";
 import { localDay } from "../src/sales/workdays.js";
 import { draftProblems } from "../src/sales/autopilot/review.js";
@@ -147,7 +147,8 @@ async function venture(e: Env, autopilot: Record<string, unknown> = {}, options:
     await db.collection(OFFER_VERSIONS).insertOne({ _id: `${offerId}-v1`, offerId, workspaceId: "workspace-a", ventureId, version: 1, status: "approved", name: "Dealer Growth", packet, change: "First", proposedBy: "user-head", via: "app", approvedBy: "user-head", approvedAt: now, createdAt: now, updatedAt: now });
     await db.collection(OFFERS).insertOne({ _id: offerId, workspaceId: "workspace-a", ventureId, name: "Dealer Growth", state: "active", approvedVersionId: `${offerId}-v1`, createdBy: "user-head", createdAt: now, updatedAt: now });
   }
-  await db.collection("sales_settings").insertOne({ _id: ventureId, workspaceId: "workspace-a", autopilot: { enabled: true, runAsUserId: "user-head", ...autopilot }, createdAt: now, updatedAt: now });
+  // A postal address: every first email the app sends carries one (docs/sales-channels.md section 3d).
+  await db.collection("sales_settings").insertOne({ _id: ventureId, workspaceId: "workspace-a", postalAddress: "12 Test Lane, Raipur 492001, India", autopilot: { enabled: true, runAsUserId: "user-head", ...autopilot }, createdAt: now, updatedAt: now });
   return { ventureId, offerId, pipelineId: `pipeline-${ventureId}` };
 }
 async function addLead(e: Env, pipelineId: string, host: string, extra: Record<string, unknown> = {}): Promise<string> {
@@ -388,6 +389,165 @@ test("the message rules: no draft with a price or a link or without a subject, n
   assert.equal(summary!.failed, 3);
   assert.equal(await db.collection("sales_drafts").countDocuments({ ventureId: v.ventureId }), 0);
   assert.ok([blocked, noEmail].every(Boolean));
+});
+
+test("no postal address: a US lead gets an Instagram or LinkedIn message to send by hand, an email-only US or a Canadian lead nothing, a lead elsewhere an email; Send by hand lists them", skip, async () => {
+  const e = await getEnv();
+  const db = e.database.db;
+  const v = await venture(e, { judge: false, review: false, replies: false });
+  await db.collection("sales_settings").updateOne({ _id: v.ventureId }, { $set: { postalAddress: "", allowedChannels: ["email", "instagram", "linkedin"] } });
+  const recommended = async (host: string, extra: Record<string, unknown>) => {
+    const id = await addLead(e, v.pipelineId, host, extra);
+    await db.collection("opportunities").updateOne({ _id: id }, { $set: { stage: "approved_for_contact", needsYou: false, verdict: { verdictId: `v-${host}`, decision: "recommend", confidence: "high", summary: "s", signal: "Dealers wanted", overridden: false, via: "claude", by: "user-head", at: new Date() } } });
+    return id;
+  };
+  const usInsta = await recommended("usinsta.example", { country: "USA", contactRoutes: [{ kind: "email", value: "sales@usinsta.example" }, { kind: "instagram", value: "@usinsta_media" }] });
+  const usEmail = await recommended("usemail.example", { country: "United States" });
+  const nowhere = await recommended("nowhere.example", { contactRoutes: [{ kind: "email", value: "sales@nowhere.example" }, { kind: "linkedin", value: "https://www.linkedin.com/in/jane-nowhere" }] });
+  const india = await recommended("india.example", { country: "India" });
+  const canada = await recommended("canada.example", { country: "Canada", contactRoutes: [{ kind: "instagram", value: "@canada_media" }] });
+  const companyPage = await recommended("companypage.example", { country: "US", contactRoutes: [{ kind: "linkedin", value: "https://www.linkedin.com/company/company-page" }] });
+  const INSTAGRAM = { subject: "Ignored", body: "Your page says dealers are wanted across Chhattisgarh. We help pump makers find and keep dealers. Worth a quick chat?" };
+  const NOTE = { subject: "", body: "Saw you want dealers across Chhattisgarh. We help pump makers find and keep them. Open to a short chat?" };
+  const { model, asked } = fakeModel({
+    "sales.autopilot.first_touch": (question) => question.system.includes("Instagram direct message") ? INSTAGRAM : question.system.includes("LinkedIn connection note") ? NOTE : EMAIL,
+    "sales.autopilot.follow_up": (question) => question.system.includes("Instagram direct message") ? { subject: "", body: "One more thought on dealers: would a two-line plan help?" } : EMAIL,
+  });
+  const { autopilot } = runner(e, model, fakeReader({}).reader);
+  await autopilot.runOnce(v.ventureId);
+  assert.equal(asked.length, 3, "only the leads a message can reach are written to");
+  const draftOf = (leadId: string) => db.collection("sales_drafts").findOne({ leadId, purpose: "first_touch" });
+  const insta = (await draftOf(usInsta))!;
+  assert.deepEqual([insta.channel, insta.subject, insta.body, insta.status], ["instagram", undefined, INSTAGRAM.body, "in_review"]);
+  assert.match(asked.find((item) => item.user.includes("usinsta"))!.system, /No links, web addresses, email addresses or @handles/);
+  assert.equal((await draftOf(nowhere))!.channel, "linkedin", "a lead whose country isn't known: its email waits, a LinkedIn note can go");
+  assert.equal((await draftOf(india))!.channel, "email");
+  for (const id of [usEmail, canada, companyPage]) assert.equal(await draftOf(id), null);
+
+  // Reviewed and ready: Send by hand lists the two messages (not the email), with today's counts and the venture's (empty) address.
+  await db.collection("sales_drafts").updateMany({ ventureId: v.ventureId }, { $set: { status: "ready", review: { result: "pass", issues: [], notes: "", by: "user-head", via: "claude", at: new Date() } } });
+  const listed = expectStatus(await e.app("head", "GET", `/sales/hand-sends?ventureId=${v.ventureId}`), 200).data;
+  assert.deepEqual(listed.items.map((item: { channel: string }) => item.channel).sort(), ["instagram", "linkedin"]);
+  assert.equal(listed.items.find((item: { channel: string }) => item.channel === "instagram").lead.country, "USA");
+  assert.deepEqual(listed.ventures, [{ ventureId: v.ventureId, postalAddress: "", leadsCountry: "", channels: [{ channel: "instagram", allowed: true, used: 0, cap: 20 }, { channel: "linkedin", allowed: true, used: 0, cap: 15 }] }]);
+  assert.deepEqual(expectStatus(await e.app("contrib", "GET", `/sales/hand-sends?ventureId=${v.ventureId}`), 200).data.items, [], "only leads the person may send for");
+  // Sent from the phone and marked sent: off the list, counted, the lead contacted.
+  expectStatus(await e.app("head", "POST", `/sales/drafts/${insta._id}/sent`, { sentVia: "manual", requestId: "req-hand-0001", expectedUpdatedAt: listed.items.find((item: { channel: string }) => item.channel === "instagram").updatedAt }), 201);
+  const after = expectStatus(await e.app("head", "GET", `/sales/hand-sends?ventureId=${v.ventureId}`), 200).data;
+  assert.deepEqual(after.items.map((item: { channel: string }) => item.channel), ["linkedin"]);
+  assert.equal(after.ventures[0].channels[0].used, 1);
+  assert.equal((await db.collection("opportunities").findOne({ _id: usInsta }))!.stage, "contacted");
+
+  // Its follow-up, when due, goes on Instagram too.
+  await db.collection("opportunities").updateOne({ _id: usInsta }, { $set: { followUpDueAt: new Date(Date.now() - 60_000) } });
+  await autopilot.runOnce(v.ventureId);
+  const followUp = (await db.collection("sales_drafts").findOne({ leadId: usInsta, purpose: "follow_up" }))!;
+  assert.deepEqual([followUp.channel, followUp.subject], ["instagram", undefined]);
+
+  // A message to a lead in Canada waits for the postal address: listed as waiting, out of Today's ready list, and refused if marked sent.
+  const now = new Date();
+  await db.collection("sales_drafts").insertOne({ _id: `canada-draft-${suffix}`, workspaceId: "workspace-a", ventureId: v.ventureId, leadId: canada, channel: "instagram", purpose: "first_touch", body: "A short question about your reels?", status: "ready", authorId: "user-head", authorVia: "claude", authorSessionId: "auto-w:x", review: { result: "pass", issues: [], notes: "", by: "user-head", via: "claude", at: now }, createdAt: now, updatedAt: now });
+  assert.ok(expectStatus(await e.app("head", "GET", `/sales/hand-sends?ventureId=${v.ventureId}`), 200).data.items.some((item: { id: string }) => item.id === `canada-draft-${suffix}`));
+  assert.ok(!expectStatus(await e.app("head", "GET", `/sales/overview?ventureId=${v.ventureId}`), 200).data.readyToSend.some((item: { id: string }) => item.id === `canada-draft-${suffix}`));
+  const refused = expectStatus(await e.app("head", "POST", `/sales/drafts/canada-draft-${suffix}/sent`, { sentVia: "manual", requestId: "req-hand-0002" }), 409);
+  assert.match(refused.body.error.message, /Canada/);
+  await db.collection("sales_settings").updateOne({ _id: v.ventureId }, { $set: { postalAddress: "PO Box 12, Austin TX 78701" } });
+  expectStatus(await e.app("head", "POST", `/sales/drafts/canada-draft-${suffix}/sent`, { sentVia: "manual", requestId: "req-hand-0003" }), 201);
+});
+
+test("email first, then Instagram: with the venture's switch on, a first email with no answer gets its one follow-up as an Instagram message; without a profile, or switched off, an email", skip, async () => {
+  const e = await getEnv();
+  const db = e.database.db;
+  const v = await venture(e, { judge: false, review: false, replies: false });
+  await db.collection("sales_settings").updateOne({ _id: v.ventureId }, { $set: { allowedChannels: ["email", "instagram"], followUpOnInstagram: true } });
+  const contacted = async (host: string, extra: Record<string, unknown>) => {
+    const id = await addLead(e, v.pipelineId, host, { country: "USA", ...extra });
+    const now = new Date();
+    await db.collection("opportunities").updateOne({ _id: id }, { $set: { stage: "contacted", needsYou: false, lastTouchAt: new Date(now.getTime() - 6 * 86_400_000), followUpDueAt: new Date(now.getTime() - 60_000), verdict: { verdictId: `v-${host}`, decision: "recommend", confidence: "high", summary: "s", signal: "Dealers wanted", overridden: false, via: "claude", by: "user-head", at: now } } });
+    await db.collection("sales_drafts").insertOne({ _id: `first-${host}-${suffix}`, workspaceId: "workspace-a", ventureId: v.ventureId, leadId: id, channel: "email", purpose: "first_touch", subject: "Your dealer network", body: EMAIL.body, status: "sent", sentAt: new Date(now.getTime() - 6 * 86_400_000), authorId: "user-head", authorVia: "claude", createdAt: now, updatedAt: now });
+    await db.collection("sales_activities").insertOne({ _id: `act-${host}-${suffix}`, workspaceId: "workspace-a", ventureId: v.ventureId, leadId: id, actorId: "user-head", via: "app", kind: "email", direction: "out", body: EMAIL.body, at: new Date(now.getTime() - 6 * 86_400_000), createdAt: now });
+    return id;
+  };
+  const both = await contacted("bothroutes.example", { contactRoutes: [{ kind: "email", value: "sales@bothroutes.example" }, { kind: "instagram", value: "@bothroutes" }] });
+  const emailOnly = await contacted("emailonly.example", {});
+  const DM = { subject: "", body: "Wrote to you by email last week about dealer growth. Would a two-line plan be useful?" };
+  const { model, asked } = fakeModel({ "sales.autopilot.follow_up": (question) => question.system.includes("Instagram direct message") ? DM : EMAIL });
+  const { autopilot } = runner(e, model, fakeReader({}).reader);
+  await autopilot.runOnce(v.ventureId);
+  const followUpOf = (leadId: string) => db.collection("sales_drafts").findOne({ leadId, purpose: "follow_up" });
+  assert.deepEqual([(await followUpOf(both))!.channel, (await followUpOf(both))!.subject], ["instagram", undefined]);
+  assert.equal((await followUpOf(emailOnly))!.channel, "email");
+  const across = asked.find((item) => item.user.includes("bothroutes"))!;
+  assert.match(across.system, /got our email a few days ago/);
+  assert.match(across.user, /The first email we sent/);
+
+  // Switched off: the same lead's follow-up would be an email.
+  await db.collection("sales_drafts").deleteMany({ leadId: both, purpose: "follow_up" });
+  await db.collection("opportunities").updateOne({ _id: both }, { $unset: { autopilot: "" } });
+  await db.collection("sales_settings").updateOne({ _id: v.ventureId }, { $set: { followUpOnInstagram: false } });
+  await autopilot.runOnce(v.ventureId);
+  assert.equal((await followUpOf(both))!.channel, "email");
+});
+
+test("a venture that says its leads are in India: a lead with no country gets its email with the opt-out line alone, no postal address needed", skip, async () => {
+  const e = await getEnv();
+  const db = e.database.db;
+  const v = await venture(e, { judge: false, review: false, replies: false });
+  await db.collection("sales_settings").updateOne({ _id: v.ventureId }, { $set: { postalAddress: "", leadsCountry: "India" } });
+  const id = await addLead(e, v.pipelineId, "homelead.example");
+  await db.collection("opportunities").updateOne({ _id: id }, { $set: { stage: "approved_for_contact", needsYou: false, verdict: { verdictId: "v-home", decision: "recommend", confidence: "high", summary: "s", signal: "Dealers wanted", overridden: false, via: "claude", by: "user-head", at: new Date() } } });
+  const usId = await addLead(e, v.pipelineId, "uslead.example", { country: "USA" });
+  await db.collection("opportunities").updateOne({ _id: usId }, { $set: { stage: "approved_for_contact", needsYou: false, verdict: { verdictId: "v-us", decision: "recommend", confidence: "high", summary: "s", signal: "Dealers wanted", overridden: false, via: "claude", by: "user-head", at: new Date() } } });
+  const { model, asked } = fakeModel({ "sales.autopilot.first_touch": () => EMAIL });
+  const { autopilot } = runner(e, model, fakeReader({}).reader);
+  await autopilot.runOnce(v.ventureId);
+  assert.equal(asked.length, 1, "the US lead's email still waits for the address");
+  assert.equal((await db.collection("sales_drafts").findOne({ leadId: id }))!.channel, "email");
+  assert.equal(await db.collection("sales_drafts").findOne({ leadId: usId }), null);
+  assert.equal(expectStatus(await e.app("head", "GET", `/sales/settings?ventureId=${v.ventureId}`), 200).data.leadsCountry, "India");
+});
+
+test("no starvation by channel: leads no channel can reach step aside for a day, so a reachable lead behind 20 of them is written", skip, async () => {
+  const e = await getEnv();
+  const db = e.database.db;
+  const v = await venture(e, { judge: false, review: false, replies: false });
+  await db.collection("sales_settings").updateOne({ _id: v.ventureId }, { $set: { postalAddress: "", allowedChannels: ["email", "instagram", "linkedin"] } });
+  const recommended = async (host: string, extra: Record<string, unknown>) => {
+    const id = await addLead(e, v.pipelineId, host, extra);
+    await db.collection("opportunities").updateOne({ _id: id }, { $set: { stage: "approved_for_contact", needsYou: false, verdict: { verdictId: `v-${host}`, decision: "recommend", confidence: "high", summary: "s", signal: "Dealers wanted", overridden: false, via: "claude", by: "user-head", at: new Date() } } });
+    return id;
+  };
+  // In Canada by their region (the query can't tell), with an Instagram profile and no postal address: no channel can reach them.
+  const stuck: string[] = [];
+  for (let index = 0; index < 22; index++) stuck.push(await recommended(`stuck${index}.example`, { region: "Ontario", contactRoutes: [{ kind: "instagram", value: `@stuck_${index}` }] }));
+  const reachable = await recommended("reachable.example", { country: "USA", contactRoutes: [{ kind: "instagram", value: "@reachable_one" }] });
+  const { model, asked } = fakeModel({ "sales.autopilot.first_touch": () => ({ subject: "", body: "Saw your reels on dealer growth. Would a short sample edit help?" }) });
+  const { autopilot } = runner(e, model, fakeReader({}).reader);
+  await autopilot.runOnce(v.ventureId);
+  await autopilot.runOnce(v.ventureId);
+  assert.equal(asked.length, 1, "only the reachable lead is ever asked for");
+  assert.equal((await db.collection("sales_drafts").findOne({ leadId: reachable }))!.channel, "instagram");
+  const parked = (await db.collection("opportunities").findOne({ _id: stuck[0] }))!;
+  assert.equal(parked.autopilot.step, "no_channel");
+  assert.equal(parked.autopilot.attempts ?? 0, 0, "stepping aside uses no try");
+});
+
+test("the message rules for Instagram and LinkedIn: no subject kept, short, nothing to click", () => {
+  assert.ok("problem" in checkMessage({ subject: "", body: "Follow us @buildory_studio for more" }, "first_touch", "instagram"), "no @handle");
+  assert.ok("body" in checkMessage({ subject: "", body: "Mail me, we're at the studio" }, "first_touch", "instagram"));
+  assert.ok("problem" in checkMessage({ subject: "", body: "Only 500 USD a month?" }, "first_touch", "instagram"));
+  assert.ok("problem" in checkMessage({ subject: "", body: "Just 499 dollars?" }, "first_touch", "instagram"));
+  assert.ok("body" in checkMessage({ subject: "", body: "Your clients lost 20 pounds: want reels that show it?" }, "first_touch", "instagram"), "a weight is not a price");
+  assert.ok("problem" in checkMessage({ subject: "", body: "x".repeat(201) }, "first_touch", "linkedin"), "a free account's note holds 200 characters");
+  assert.ok("problem" in checkMessage({ subject: "", body: "x".repeat(150) }, "first_touch", "linkedin", 60), "room is kept for the lines added for Canada");
+  assert.ok(hasRouteFor({ contactRoutes: [{ kind: "linkedin", value: "https://www.linkedin.com/in/jane-doe?utm_source=share&utm_medium=member_ios" }] } as never, "linkedin"), "the app's share link");
+  assert.ok(!hasRouteFor({ contactRoutes: [{ kind: "linkedin", value: "https://www.linkedin.com/company/acme" }] } as never, "linkedin"), "a company page can't be messaged");
+  assert.deepEqual(checkMessage({ subject: "Hi", body: "One question?" }, "first_touch", "instagram"), { body: "One question?" });
+  assert.ok("problem" in checkMessage({ subject: "", body: "See acme.in for more" }, "first_touch", "instagram"));
+  assert.ok("problem" in checkMessage({ subject: "", body: "Book here wa.me/919800000000" }, "first_touch", "instagram"), "not even a wa.me line");
+  assert.ok("body" in checkMessage({ subject: "", body: "x".repeat(301) }, "follow_up", "linkedin"));
+  assert.ok("problem" in checkMessage({ subject: "", body: "It costs $500 a month?" }, "first_touch", "instagram"));
+  assert.ok("problem" in checkMessage({ subject: "", body: "  " }, "first_touch", "instagram"));
 });
 
 test("replies: sorted with Claude through the app's own rules; an opt-out suppresses at once; a warm email gets a reply draft that is never queued", skip, async () => {

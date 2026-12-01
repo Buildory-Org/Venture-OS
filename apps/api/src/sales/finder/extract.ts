@@ -3,12 +3,12 @@
 // portal (a hint for Claude, never a reason to skip), where it is (Indian PIN codes, state and city names), a category guess, and whether
 // this is a company's own site at all. Nothing is guessed: no email is made up, no route comes from another site, and no PAN or GSTIN is
 // kept. Page text is data, never instructions.
-import { engineContactRouteSchema } from "@venture-studio/contracts";
+import { finderContactRouteSchema } from "@venture-studio/contracts";
 import { guessCompany, hostOf, isDirectory } from "../search-engines.js";
 import { extractEmails, extractPhones, normalizeEmail, normalizePhone } from "../suppression.js";
 import type { PageLink, ParsedPage } from "./html.js";
 
-export type FinderRoute = { kind: "email" | "phone" | "whatsapp" | "website_form"; value: string; sourceUrl: string };
+export type FinderRoute = { kind: "email" | "phone" | "whatsapp" | "website_form" | "instagram" | "linkedin"; value: string; sourceUrl: string };
 export type FinderSignal = { key: string; claim: string; quote: string; url: string };
 export type SiteFacts = {
   domain: string; website: string; companyName: string; routes: FinderRoute[]; signals: FinderSignal[]; dealerPortal?: { quote: string; url: string };
@@ -80,7 +80,7 @@ export function pickPages(home: ParsedPage, max = 4): string[] {
 const PLACEHOLDER_DOMAINS = new Set(["example.com", "example.org", "example.net", "domain.com", "yourdomain.com", "yoursite.com", "website.com", "email.com", "sentry.io", "wixpress.com", "sentry-next.wixpress.com"]);
 const FILE_TLD = /\.(png|jpe?g|gif|webp|svg|bmp|ico|css|js|json|pdf|zip|mp4|webm|woff2?)$/i;
 const EMAIL_SHAPE = /^(?!\.)(?!.*\.\.)[a-z0-9_'+.-]*[a-z0-9_+-]@([a-z0-9][a-z0-9-]*\.)+[a-z]{2,24}$/;
-const plausibleEmail = (email: string) => { const domain = email.slice(email.lastIndexOf("@") + 1); return email.length <= 254 && EMAIL_SHAPE.test(email) && !FILE_TLD.test(domain) && !PLACEHOLDER_DOMAINS.has(domain); };
+export const plausibleEmail = (email: string) => { const domain = email.slice(email.lastIndexOf("@") + 1); return email.length <= 254 && EMAIL_SHAPE.test(email) && !FILE_TLD.test(domain) && !PLACEHOLDER_DOMAINS.has(domain); };
 /** Lines about tax, registration, bank, order and model numbers (and fax lines): the digits on them are not phone numbers. */
 const NOT_A_PHONE_LINE = /\b(gst|gstin|pan|cin|tan|a\/c|account|ifsc|udyam|udyog|iec|msme|registration|reg\.? no|fax|(order|invoice|model|part|serial|ref)\.? ?(no|number|id)|hsn|sku)\b/i;
 const PHONE_CUE = /\b(ph|phone|tel|telephone|mob|mobile|cell|call|contact|landline|helpline|whats ?app)\b|☎|📞|✆/i;
@@ -97,15 +97,36 @@ function whatsappNumber(href: string): string | undefined {
 }
 
 /** The routes the company publishes on these pages: mailto links and visible emails, tel: links and visible Indian numbers, WhatsApp links and an enquiry form. */
+/** Instagram paths that are a post, a page of Instagram's own or a share link, never an account. */
+const INSTAGRAM_NOT_ACCOUNTS = new Set(["p", "reel", "reels", "tv", "stories", "explore", "accounts", "about", "developer", "legal", "direct", "web", "share", "s"]);
+/**
+ * An Instagram or LinkedIn profile a page links to, as the profile's plain link ("https://www.instagram.com/acme/",
+ * "https://www.linkedin.com/company/acme/"); a post, a share button or a search is not a profile. Undefined for anything else.
+ */
+export function socialProfile(href: string): { kind: "instagram" | "linkedin"; value: string } | undefined {
+  let url: URL;
+  try { url = new URL(href); } catch { return undefined; }
+  if (url.protocol !== "https:" && url.protocol !== "http:") return undefined;
+  const host = url.hostname.toLowerCase().replace(/^(www|m|[a-z]{2})\./, "");
+  const parts = url.pathname.split("/").filter(Boolean);
+  if (host === "instagram.com" && parts.length >= 1 && parts.length <= 2 && /^[A-Za-z0-9._]{1,30}$/.test(parts[0]!) && !INSTAGRAM_NOT_ACCOUNTS.has(parts[0]!.toLowerCase()) && (parts.length === 1 || /^(?:|reels?|tagged)$/i.test(parts[1]!))) {
+    return { kind: "instagram", value: `https://www.instagram.com/${parts[0]}/` };
+  }
+  if (host === "linkedin.com" && parts.length >= 2 && /^(company|in|school)$/i.test(parts[0]!) && /^[A-Za-z0-9_%-]{1,100}$/.test(parts[1]!)) {
+    return { kind: "linkedin", value: `https://www.linkedin.com/${parts[0]!.toLowerCase()}/${parts[1]}/` };
+  }
+  return undefined;
+}
+
 export function contactRoutes(pages: readonly ParsedPage[]): FinderRoute[] {
   const routes: FinderRoute[] = [];
   const seen = new Set<string>();
-  const caps = { email: 5, phone: 5, whatsapp: 3, website_form: 1 };
+  const caps = { email: 5, phone: 5, whatsapp: 3, website_form: 1, instagram: 1, linkedin: 2 };
   const add = (kind: FinderRoute["kind"], value: string | null | undefined, sourceUrl: string) => {
     if (!value || seen.has(`${kind}:${value}`) || routes.filter((route) => route.kind === kind).length >= caps[kind]) return;
     const route = { kind, value, sourceUrl };
-    // Only what the engine contract accepts: one plain address, a number, a form page, each with the http(s) page it came from.
-    if (!engineContactRouteSchema.safeParse(route).success) return;
+    // Only what the finder contract accepts: one plain address, a number, a form page, a profile, each with the http(s) page it came from.
+    if (!finderContactRouteSchema.safeParse(route).success) return;
     seen.add(`${kind}:${value}`);
     routes.push(route);
   };
@@ -113,7 +134,11 @@ export function contactRoutes(pages: readonly ParsedPage[]): FinderRoute[] {
     for (const link of page.links) {
       if (/^mailto:/i.test(link.href)) { const email = normalizeEmail(safeDecode(link.href.slice(7))); if (email && plausibleEmail(email)) add("email", email, page.url); }
       else if (/^tel:/i.test(link.href)) add("phone", normalizePhone(safeDecode(link.href.slice(4))), page.url);
-      else { const number = whatsappNumber(link.href); if (number) add("whatsapp", number, page.url); }
+      else {
+        const number = whatsappNumber(link.href);
+        if (number) add("whatsapp", number, page.url);
+        else { const profile = socialProfile(link.href); if (profile) add(profile.kind, profile.value, page.url); }
+      }
     }
     for (const line of page.lines) {
       for (const email of extractEmails(line)) if (plausibleEmail(email)) add("email", email, page.url);

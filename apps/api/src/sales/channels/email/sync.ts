@@ -24,7 +24,8 @@ import { atomic, type AppDocument, type Database } from "../../../db.js";
 import { actorFor } from "../../../middleware.js";
 import { canSeeVenture } from "../../access.js";
 import { auditSales, type SalesCtx } from "../../ctx.js";
-import { applyActivity, loadLead, reopenClosedBy } from "../../leads.js";
+import { addSuppression, applyActivity, loadLead, reopenClosedBy } from "../../leads.js";
+import { normalizeStage } from "../../rules.js";
 import { isSharedDomain, leadContacts, normalizeEmail, suppressionKey } from "../../suppression.js";
 import { settleSentByBounce } from "../dispatch.js";
 import { noteBounce } from "../mailbox-guard.js";
@@ -224,6 +225,31 @@ export function stripQuoted(text: string): string {
 }
 
 /** An automatic message nobody wrote (an out-of-office, a list mail): never filed as a reply. */
+/** A reply that is only "no" (what the opt-out line under our first emails asks for), "unsubscribe", "stop" or the like. */
+const STOP_REPLY = /^(?:no|nope|no,? thanks?(?: you)?|not interested|unsubscribe|stop|remove(?: me)?|please remove me|take me off(?: (?:your|the|this) list)?)[\s.!]*$/i;
+/** A sign-off under it that doesn't change that ("Thanks, John", "Cheers", "J."). */
+const SIGN_OFF = /^(?:(?:[Tt]hanks?|[Tt]hank you|[Cc]heers|[Rr]egards|[Bb]est|[Ss]orry)[\s,!.]*)?(?:[A-Z][\p{L}'.-]*(?:\s+[A-Z][\p{L}'.-]*)?)?[\s.]*$/u;
+/** What a phone or mail app writes under every message by itself. */
+const APP_LINE = /^(?:sent from my |sent from (?:yahoo|mail|outlook) |get outlook for |--\s*$)/i;
+
+/**
+ * Whether a lead's message asks us to stop (docs/sales-channels.md section 3d). "unsubscribe": an email with the subject "unsubscribe" (what a
+ * mail app's unsubscribe button sends to the List-Unsubscribe address) and at most a short note with no question in it. "no": a reply whose
+ * whole text, after the quoted thread, is a "no" or "stop" (with at most a sign-off and the phone's "Sent from my …" line); it only opts
+ * them out as the first answer to our cold email (the caller decides). Anything longer is a real reply that a person or the reply sorter reads.
+ */
+export function optOutReply(subject: string | undefined, text: string): "unsubscribe" | "no" | undefined {
+  const lines = text.split(/\r?\n/).map((line) => line.trim()).filter((line) => line && !APP_LINE.test(line));
+  if (/^\s*unsubscribe\s*$/i.test((subject ?? "").replace(/^\s*(?:(?:re|aw|sv|antw)\s*:\s*)+/i, ""))) return lines.join(" ").length <= 300 && !text.includes("?") ? "unsubscribe" : undefined;
+  if (!lines.length || lines.length > 2 || !STOP_REPLY.test(lines[0]!)) return undefined;
+  return lines.length === 1 || (lines[1]!.length <= 40 && SIGN_OFF.test(lines[1]!)) ? "no" : undefined;
+}
+/** Stages where a lead hasn't answered us yet: a bare "no" there answers our cold email. */
+const NOT_ANSWERED_YET = new Set(["identified", "researched", "approved_for_contact", "contacted"]);
+
+/** An unsubscribe email (subject "unsubscribe"), which a mail app may send marked as automatic. */
+const unsubscribing = (mail: ParsedMail) => /^\s*unsubscribe\s*$/i.test(mail.subject ?? "");
+
 export function isAutomatic(mail: ParsedMail): boolean {
   const auto = header(mail, "auto-submitted").trim().toLowerCase();
   if (auto && auto !== "no") return true;
@@ -380,12 +406,22 @@ export function createMailSync(options: MailSyncOptions): MailSync {
       if (!ours.length) return "skipped";
       return (await markBounced(ctx, account, ours, bounceReason(all), now)) ? "bounced" : "skipped";
     }
-    if (isAutomatic(mail)) return "skipped";
+    // A mail app's unsubscribe email may come marked as automatic: it is still filed (as the person asking us to stop).
+    if (isAutomatic(mail) && !unsubscribing(mail)) return "skipped";
     const from = firstAddress(mail.from);
     const sender = from ? normalizeEmail(from) : null;
     if (!from || !sender) return "skipped";
-    const lead = await leadFor(ctx, account, mail, sender, await side());
-    if (!lead) return "skipped";
+    const ours = await side();
+    const lead = await leadFor(ctx, account, mail, sender, ours);
+    if (!lead) {
+      // An unsubscribe email from an address that isn't exactly one lead's (two leads share it, or none): the address still goes on the
+      // do-not-contact list, so nothing is sent to it again. Our own side never is.
+      if (!ours.addresses.has(sender) && !ours.domains.has(domainOf(sender)) && optOutReply(mail.subject, stripQuoted(mailText(mail)) || "") === "unsubscribe") {
+        await addSuppression(ctx, [{ kind: "email", value: sender }], { reason: "Asked not to be contacted (an unsubscribe email)" }, now);
+        return "filed";
+      }
+      return "skipped";
+    }
     const externalId = messageIds(mail.messageId)[0] ?? fallbackId;
     // The same reply reaching two of our mailboxes is filed once on the lead.
     if (await db.collection("sales_activities").findOne({ workspaceId: ctx.workspaceId, leadId: String(lead._id), direction: "in", "message.externalId": externalId }, { projection: { _id: 1 } })) return "skipped";
@@ -398,7 +434,12 @@ export function createMailSync(options: MailSyncOptions): MailSync {
     try {
       await atomic(database, async (session) => {
         const fresh = await loadLead(ctx, String(lead._id), session);
-        const { activity } = await applyActivity(ctx, fresh, { kind: "email", direction: "in", body, at: at.toISOString() }, now, session, "system", { message });
+        // An unsubscribe opts them out right away (do-not-contact, follow-ups stopped: section 3d); a bare "no" does only as their first
+        // answer to our cold email. A "no" later in a conversation is a person's to read.
+        const stop = optOutReply(mail.subject, body);
+        const firstAnswer = stop === "no" && NOT_ANSWERED_YET.has(normalizeStage(fresh.stage)) && !(await db.collection("sales_activities").findOne({ workspaceId: ctx.workspaceId, leadId: String(lead._id), direction: "in" }, { projection: { _id: 1 }, session }));
+        const optOut = stop === "unsubscribe" || firstAnswer ? { replyType: "opt_out" as const } : {};
+        const { activity } = await applyActivity(ctx, fresh, { kind: "email", direction: "in", body: body || (optOut.replyType ? String(mail.subject ?? "").slice(0, 200) : body), at: at.toISOString(), ...optOut }, now, session, "system", { message });
         await auditSales(ctx, "sales.email.reply_filed", "activity", String(activity._id), String(lead.ventureId), { channel: "email" }, session);
       });
     } catch (error) {

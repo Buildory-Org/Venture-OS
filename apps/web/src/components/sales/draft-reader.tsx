@@ -1,7 +1,7 @@
 "use client";
 import { useCallback, useEffect, useId, useRef, useState } from "react";
 import clsx from "clsx";
-import { autopilotStopped, placeholderIn, type Activity, type ChannelAccount, type Draft, type Play } from "@venture-studio/contracts";
+import { addressMissing, autopilotStopped, directMessageFooter, leadMarket, placeholderIn, type Activity, type ChannelAccount, type Draft, type Play } from "@venture-studio/contracts";
 import { ArrowLeft, ArrowUpRight, Check, ChevronDown, CircleAlert, CircleCheck, Clock3, Copy, Edit, Info, Mail, RotateCcw, Send, ShieldCheck, Sparkles, X, type Icon } from "@/components/ui/icons";
 import { SlidingTabs, tabDomId } from "@/components/ui/sliding-tabs";
 import { toast } from "@/components/ui/toast";
@@ -23,6 +23,7 @@ import { canHead, goesAt, StageChip, VerdictChip, when } from "./sales-ui";
 import { useAutopilot } from "./use-autopilot";
 import { batchDrafts } from "@/lib/sales-autopilot-api";
 import { isRouteMissing } from "@/lib/sales-channels-api";
+import { RouteProof } from "./route-proof";
 
 /**
  * "delivery": the draft stays open with a new delivery state (a send that could not be confirmed, or one a person said didn't go).
@@ -173,7 +174,12 @@ export function DraftReader({ draft, play, settings, editNonce, onChanged, inlin
   const phoneLink = phoneRoute ? telHref(phoneRoute.value) : "";
   const linkedinRoute = routeOf(lead.contactRoutes, "linkedin");
   const instagramRoute = routeOf(lead.contactRoutes, "instagram");
-  const fullText = isEmail && draft.subject ? `Subject: ${draft.subject}\n\n${draft.body}` : draft.body;
+  // An Instagram or LinkedIn first message or follow-up to a lead in Canada carries the opt-out line and the venture's postal address (its
+  // law covers those messages too: docs/sales-channels.md 3d): added to what is copied, and the message waits while there is no address.
+  const coldMessage = (draft.channel === "instagram" || draft.channel === "linkedin") && (draft.purpose === "first_touch" || draft.purpose === "follow_up");
+  const messageFooter = coldMessage && settings ? directMessageFooter(settings, lead) : undefined;
+  const messageWaits = open && coldMessage && settings !== undefined && addressMissing(settings, lead, "message");
+  const fullText = isEmail && draft.subject ? `Subject: ${draft.subject}\n\n${draft.body}` : messageFooter ? `${draft.body}\n\n${messageFooter}` : draft.body;
   // Where a send through an account really goes (the API works it out: the number they wrote from, the linked Instagram conversation), else the route on file.
   const toLine = draft.sendTarget?.to || (isEmail ? emailRoute?.value : draft.channel === "linkedin" ? linkedinRoute?.value : draft.channel === "instagram" ? instagramRoute?.value : phoneRoute?.value);
 
@@ -207,7 +213,7 @@ export function DraftReader({ draft, play, settings, editNonce, onChanged, inlin
   // A hand-sent message can be recorded whenever it could be sent: ready, approved, not locked, not held by a send through an account
   // (this one's, or another version's), and not a reply to a message that was already answered.
   const sendable = plan.kind === "through" || plan.kind === "hand" || plan.kind === "no_route";
-  const mayMarkSent = editor && sendable && !heldBy && !answered;
+  const mayMarkSent = editor && sendable && !heldBy && !answered && !messageWaits;
 
   // The app (docs/sales-autopilot.md): whether it checks drafts itself, rewrites its own drafts, and sends approved emails from the queue.
   // Read only for drafts where it changes what is shown.
@@ -354,7 +360,7 @@ export function DraftReader({ draft, play, settings, editNonce, onChanged, inlin
   // Everything but the main action, behind More. While a send waits for a person to say whether it went out, the draft is neither changed nor closed.
   const items: MenuAction[] = [
     ...(editor && open && !held && plan.kind !== "needs_changes" ? [{ key: "edit", label: "Edit", icon: Edit, shortcut: "e", onSelect: startEdit }] : []),
-    { key: "copy", label: "Copy text", icon: Copy, onSelect: () => void copyText(fullText) },
+    ...(messageWaits ? [] : [{ key: "copy", label: "Copy text", icon: Copy, onSelect: () => void copyText(fullText) }]),
     ...(mayMarkSent ? [{ key: "sent", label: "I sent it myself", icon: Check, onSelect: askSent }] : []),
     ...(writer && !held ? [{ key: "veto", label: "Veto", icon: X, danger: true, onSelect: () => openConfirm("veto") }] : []),
     ...(mayDiscard && !held ? [{ key: "discard", label: "Discard", icon: Trash, danger: true, onSelect: () => openConfirm("discard") }] : []),
@@ -380,6 +386,7 @@ export function DraftReader({ draft, play, settings, editNonce, onChanged, inlin
     note = heldLine(heldBy);
   }
   else if (plan.kind === "through") main = <SendBox draft={draft} accounts={plan.accounts} recipient={toLine} window={replyOpen} names={{ contact: lead.contactName, company: lead.companyName }} lastFailure={delivery?.state === "failed" ? delivery.error || "the last try failed." : undefined} more={more} startOpen={autoSend} onResult={sentThrough} onFailed={refresh} onStale={() => void readAgain()} />;
+  else if (plan.kind === "hand" && messageWaits) main = row(quiet("It can be sent once your postal address is in Sales settings."));
   else if (plan.kind === "hand") {
     const HandIcon = plan.href ? HAND_ICON[plan.app] : Copy;
     const onHand = () => { if (plan.copyFirst || !plan.href) void copyText(fullText, plan.href ? COPIED[plan.app] : "Copied. Paste it where you send it."); askSent(); };
@@ -392,9 +399,12 @@ export function DraftReader({ draft, play, settings, editNonce, onChanged, inlin
   else if (plan.kind === "call_script") main = row(<>{editor && <WorkspaceLink href={`/sales/live/calls?call=${encodeURIComponent(lead.id)}`} className={mainButton}><Phone size={16} aria-hidden="true" />Start the call</WorkspaceLink>}{editor && phoneLink && <a href={phoneLink} className={clsx(secondaryClass, "!min-h-11 max-sm:hidden")}>Call {phoneRoute?.value}</a>}{!editor && quiet("A script to read on the call.")}</>);
   else if (plan.kind === "whatsapp_locked" || plan.kind === "do_not_contact") main = row(quiet(plan.kind === "do_not_contact" ? "Nothing can be sent to them." : "Nothing can be sent on WhatsApp yet."));
   else if (plan.kind === "held") main = row(quiet("Waiting to hear whether it went out."));
-  const recorded = editor && !answered ? recordedLine(plan, plan.kind === "through" ? plan.accounts[0] : undefined) : "";
+  const recorded = editor && !answered && !messageWaits ? recordedLine(plan, plan.kind === "through" ? plan.accounts[0] : undefined) : "";
   // A placeholder left for a person to fill ("[REEL LINK]"): the API sends nothing while one is there.
   const placeholder = open && sendChannel ? placeholderIn(draft.subject, draft.body) : undefined;
+  // A first email or follow-up the app sends to a lead in the US or Canada (or of unknown country) carries the venture's postal address:
+  // none set, the app doesn't send it. A message by hand to a lead in Canada waits for it too.
+  const noPostalAddress = open && isEmail && (draft.purpose === "first_touch" || draft.purpose === "follow_up") && plan.kind === "through" && settings !== undefined && addressMissing(settings, lead, "email");
   const connectMailbox = editor && isEmail && channelsOn && (plan.kind === "hand" || plan.kind === "no_route");
 
   return <div className={clsx("space-y-4", !inline && "p-4 sm:p-5")}>
@@ -408,6 +418,7 @@ export function DraftReader({ draft, play, settings, editNonce, onChanged, inlin
     {open && draft.reopenedBecause === "bounced" && <p className="flex items-center gap-1.5 text-xs font-semibold text-warning-text"><RotateCcw size={13} aria-hidden="true" className="shrink-0" />Reopened: the email bounced{draft.reopenedAt ? <span className="font-medium opacity-80"> · {stamp(draft.reopenedAt)}</span> : null}</p>}
     <p className="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-neutral-500">
       <span className="min-w-0">To <b className="font-semibold text-neutral-800 [overflow-wrap:anywhere]">{toLine || (isCallOpener ? "a phone call" : "no route on file")}</b></span>
+      {isEmail && open && emailRoute && !doNotContact && <RouteProof leadId={lead.id} route={emailRoute} canConfirm={editor} onConfirmed={() => void readAgain()} />}
       <span>Written by <b className="font-semibold text-neutral-800">{draft.authorVia === "claude" ? `Claude, for ${personName(draft.authorId)}` : personName(draft.authorId)}</b></span>
       <span>{stamp(draft.createdAt)}</span>
     </p>
@@ -433,11 +444,13 @@ export function DraftReader({ draft, play, settings, editNonce, onChanged, inlin
       {whatsappLocked && !doNotContact && <Callout tone="amber" icon={Whatsapp} title="WhatsApp stays locked until they opt in">{lead.companyName} has not said yes to WhatsApp, so this cannot be sent or opened. They opt in when they message us, or say yes on a call or by email, and a person records it on the lead. Until then, start with a call, or an email that ends &ldquo;Prefer WhatsApp?&rdquo;.{editor && <WorkspaceLink href={`/sales/live/calls?call=${encodeURIComponent(lead.id)}`} className="mt-2 inline-flex min-h-8 items-center gap-1.5 font-semibold underline underline-offset-2"><Phone size={14} />Call instead</WorkspaceLink>}</Callout>}
       {answered && <Callout tone="blue" icon={CircleCheck} title="Their message was already answered">{answered.by ? (answered.by === session?.user.id ? "You" : personName(answered.by)) : "Someone"} replied by {CHANNEL_LABEL[answered.channel]?.toLowerCase() ?? answered.channel} on {stamp(answered.at)}. This reply isn&apos;t needed{mayDiscard ? ": discard it under More" : ""}.</Callout>}
       {placeholder && !doNotContact && <Callout tone="amber" icon={CircleAlert} title="It still has a placeholder">This message still has {placeholder} in it: edit it before it goes. It can&apos;t be sent until then.{editor && !held && plan.kind !== "needs_changes" && <button type="button" onClick={startEdit} className="mt-2 flex min-h-8 items-center gap-1.5 font-semibold underline underline-offset-2"><Edit size={14} aria-hidden="true" />Edit the message</button>}</Callout>}
+      {messageWaits && !doNotContact && <Callout tone="amber" icon={CircleAlert} title="Waits for your postal address">{lead.companyName} is in Canada, whose law asks every sales message, Instagram and LinkedIn too, for the sender&apos;s postal address and a way to opt out. Once it&apos;s set in Sales settings, both are added when you copy the message.<WorkspaceLink href={`/sales/live/setup?venture=${encodeURIComponent(draft.ventureId)}`} className="mt-2 flex min-h-8 w-fit items-center gap-1.5 font-semibold underline underline-offset-2">Open Sales settings<ArrowUpRight size={13} aria-hidden="true" /></WorkspaceLink></Callout>}
+      {noPostalAddress && !doNotContact && <Callout tone="amber" icon={CircleAlert} title="Add your business postal address first">{leadMarket(lead) === "unknown" ? `${lead.companyName}'s country isn't written down (set it on the lead, or say where your leads are in Sales settings), so it counts as the US or Canada: their` : "US and Canadian"} law asks every sales email for a postal address and a way to opt out. The app adds both under the signature once the address is set in Sales settings. Emails to leads in other countries go with the opt-out line alone; or send this lead an Instagram or LinkedIn message instead.<WorkspaceLink href={`/sales/live/setup?venture=${encodeURIComponent(draft.ventureId)}`} className="mt-2 flex min-h-8 w-fit items-center gap-1.5 font-semibold underline underline-offset-2">Open Sales settings<ArrowUpRight size={13} aria-hidden="true" /></WorkspaceLink></Callout>}
       {isCallOpener && !doNotContact && <Callout tone="blue" icon={Phone} title="This is a script for a call, not a message">Claude shows it in call mode while you speak to them. There is nothing to send.</Callout>}
       {inFlight && <Callout tone="blue" icon={Clock3} title="Being sent right now">{sentThroughLabel ? `Through ${sentThroughLabel}. ` : ""}Refresh in a moment to see whether it went out.</Callout>}
       {uncertain && <Callout tone="amber" icon={CircleAlert} title="We couldn't confirm it went out">{delivery?.error ? `${delivery.error}. ` : ""}Check {isEmail ? "your Sent folder" : draft.channel === "whatsapp" ? "the venture's WhatsApp" : "the venture's Instagram"}{draft.sentAccountId && sentThroughLabel ? ` (${sentThroughLabel})` : ""}, then say what happened. It can&apos;t be sent again until you do.{editor && <span className="mt-2 block"><DeliveryReconcile draftId={draft.id} onDone={reconciled} /></span>}</Callout>}
       {plan.kind !== "through" && draft.status === "ready" && delivery?.state === "failed" && <Callout tone="red" icon={CircleAlert} title="The last try didn't send">{delivery.error ? `${delivery.error}. ` : ""}Nothing went out. Send it again, or send it yourself and mark it sent.</Callout>}
-      {instagramClosed && editor && plan.kind === "hand" && <Callout tone="blue" icon={Instagram} title="Send this one from the Instagram app">Instagram only lets the app answer someone within 24 hours of their last message, and {lead.companyName} hasn&apos;t written in that time. Copy it, send it from the venture&apos;s Instagram, then mark it sent.</Callout>}
+      {instagramClosed && editor && plan.kind === "hand" && !messageWaits && <Callout tone="blue" icon={Instagram} title="Send this one from the Instagram app">Instagram only lets the app answer someone within 24 hours of their last message, and {lead.companyName} hasn&apos;t written in that time. Copy it, send it from the venture&apos;s Instagram, then mark it sent.</Callout>}
     </div>}
 
     {writer && open && !editing && main && <section aria-label="Send" className={inline ? "space-y-1.5" : "sticky bottom-0 z-[5] -mx-4 space-y-1.5 border-t border-neutral-100 bg-white px-4 pb-3 pt-3 sm:-mx-5 sm:px-5"}>

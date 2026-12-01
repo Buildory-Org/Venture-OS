@@ -16,7 +16,7 @@ import type { MailAddress, MailFolder, MailFolderRole, MailRow } from "@venture-
 import { AppError } from "../../../errors.js";
 import type { AppDocument } from "../../../db.js";
 import { openSecrets, type ChannelEnv } from "../accounts.js";
-import { connectImap, domainOf, imapFailure, MailServerRefused, settingsOf, smtpSession, type EmailSettings } from "./provider.js";
+import { connectImap, domainOf, imapFailure, MailServerRefused, settingsOf, smtpSession, unsubscribeHeader, type EmailSettings } from "./provider.js";
 import { htmlToText } from "./sync.js";
 
 // ---- The IMAP client ------------------------------------------------------------------------------------------------------------------
@@ -533,7 +533,7 @@ export const idsIn = (value: string | string[] | undefined): string[] => (Array.
 
 export type OutgoingFile = { filename: string; contentType: string; content: Buffer };
 /** The message as it goes out: plain text from the person's name and address, threaded under the message it answers. */
-export async function composeMail(settings: Pick<EmailSettings, "address" | "senderName">, input: { to: string[]; cc: string[]; subject: string; text: string; answering?: ParsedMail | undefined; files: OutgoingFile[] }, now = new Date()): Promise<{ raw: Buffer; messageId: string; threadKey: string }> {
+export async function composeMail(settings: Pick<EmailSettings, "address" | "senderName">, input: { to: string[]; cc: string[]; subject: string; text: string; answering?: ParsedMail | undefined; files: OutgoingFile[]; unsubscribe?: string | undefined }, now = new Date()): Promise<{ raw: Buffer; messageId: string; threadKey: string }> {
   const messageId = `<mail-${randomUUID()}@${domainOf(settings.address) || "localhost"}>`;
   const answered = input.answering?.messageId ? idsIn(input.answering.messageId)[0] : undefined;
   const references = answered ? [...new Set([...idsIn(input.answering?.references), answered])].slice(-20) : [];
@@ -541,6 +541,7 @@ export async function composeMail(settings: Pick<EmailSettings, "address" | "sen
     from: { name: settings.senderName, address: settings.address }, to: input.to, ...(input.cc.length ? { cc: input.cc } : {}), subject: input.subject, text: input.text,
     messageId, date: now, ...(answered ? { inReplyTo: answered, references } : {}),
     attachments: input.files.map((file) => ({ filename: file.filename, contentType: file.contentType, content: file.content })),
+    ...(input.unsubscribe ? { headers: { "List-Unsubscribe": unsubscribeHeader(input.unsubscribe) } } : {}),
     disableFileAccess: true, disableUrlAccess: true,
   });
   const raw = await composer.compile().build();

@@ -67,5 +67,5 @@ export function strictLinkProblem(raw: string, allowWaLastLine: boolean): string
   return `The message names a web address or an email address (${found[0]}): mail turns it into a link. Messages carry none, except one wa.me line at the end of an email.`;
 }
 
-/** A price or an amount in a message's text: first messages and follow-ups carry none (it is said on the call). */
-export const PRICE_IN_TEXT = /(?:₹|\$|€|£)\s?\d|\b(?:rs\.?|inr|usd)\s?\d|\b\d[\d,.]*\s?(?:rupees|lakhs?|lacs?|crores?)\b/i;
+/** A price or an amount in a message's text: first messages and follow-ups carry none (it is said on the call). Not "pounds" (a weight, to a fitness coach). */
+export const PRICE_IN_TEXT = /(?:₹|\$|€|£)\s?\d|\b(?:rs\.?|inr|usd|cad|eur|gbp)\s?\d|\b\d[\d,.]*\s?(?:rupees|lakhs?|lacs?|crores?|dollars?|bucks|usd|cad|euros?|eur|gbp|inr)\b/i;

@@ -1,7 +1,7 @@
 "use client";
 import { useState } from "react";
 import clsx from "clsx";
-import { SALES_CHANNELS } from "@venture-studio/contracts";
+import { DEFAULT_OPT_OUT_LINE, SALES_CHANNELS, coldEmailFooter, leadMarket, postalAddressLine } from "@venture-studio/contracts";
 import { Plus, X } from "@/components/ui/icons";
 import { Select } from "@/components/ui/select";
 import { toast } from "@/components/ui/toast";
@@ -20,7 +20,7 @@ const dateLabel = new Intl.DateTimeFormat("en-IN", { timeZone: "UTC", day: "nume
 const dayLabel = (date: string) => dateLabel.format(new Date(`${date}T00:00:00Z`));
 const isRealDate = (value: string) => /^\d{4}-\d{2}-\d{2}$/.test(value) && new Date(`${value}T00:00:00Z`).toISOString().startsWith(value);
 
-/** Compact form for a venture's working days, holidays, reply and follow-up timing, daily limits, open tracking, channels and approval mode. */
+/** Compact form for a venture's working days, holidays, reply and follow-up timing, daily limits, open tracking, the cold email footer, channels and approval mode. */
 export function SetupSettingsForm({ ventureId, initial, onSaved }: { ventureId: string; initial: SalesSettingsView; onSaved: (saved: SalesSettingsView) => void }) {
   const [days, setDays] = useState<number[]>(initial.workingDays);
   const [followUp, setFollowUp] = useState(String(initial.followUpAfterWorkingDays));
@@ -30,6 +30,10 @@ export function SetupSettingsForm({ ventureId, initial, onSaved }: { ventureId: 
   const [linkedin, setLinkedin] = useState(String(initial.dailyCaps.linkedin ?? 15));
   const [instagram, setInstagram] = useState(String(initial.dailyCaps.instagram ?? 20));
   const [trackOpens, setTrackOpens] = useState(initial.trackOpens ?? false);
+  const [followUpOnInstagram, setFollowUpOnInstagram] = useState(initial.followUpOnInstagram ?? false);
+  const [postalAddress, setPostalAddress] = useState(initial.postalAddress ?? "");
+  const [optOutLine, setOptOutLine] = useState(initial.optOutLine ?? "");
+  const [leadsCountry, setLeadsCountry] = useState(initial.leadsCountry ?? "");
   const [approval, setApproval] = useState<SalesSettingsView["approvalMode"]>(initial.approvalMode);
   const [channels, setChannels] = useState<SalesSettingsView["allowedChannels"]>(initial.allowedChannels);
   const [holidays, setHolidays] = useState<string[]>(initial.blackoutDates);
@@ -52,7 +56,7 @@ export function SetupSettingsForm({ ventureId, initial, onSaved }: { ventureId: 
     if (Object.values(values).some((value) => !Number.isInteger(value) || value < 0)) { setError("Days, hours and limits are whole numbers."); return; }
     setBusy(true); setError("");
     try {
-      const saved = await putSalesSettings(ventureId, { workingDays: days, blackoutDates: holidays, followUpAfterWorkingDays: values.followUp, replySlaHours: values.sla, dailyCaps: { email: values.emails, whatsapp: values.whatsapp, linkedin: values.linkedin, instagram: values.instagram }, approvalMode: approval, allowedChannels: channels, timezone: zone, trackOpens });
+      const saved = await putSalesSettings(ventureId, { workingDays: days, blackoutDates: holidays, followUpAfterWorkingDays: values.followUp, replySlaHours: values.sla, dailyCaps: { email: values.emails, whatsapp: values.whatsapp, linkedin: values.linkedin, instagram: values.instagram }, approvalMode: approval, allowedChannels: channels, timezone: zone, trackOpens, postalAddress: postalAddress.trim(), optOutLine: optOutLine.trim(), leadsCountry: leadsCountry.trim(), followUpOnInstagram: followUpOnInstagram && channels.includes("instagram") });
       rememberSalesSettings(saved);
       toast({ title: "Settings saved", body: "They apply to every lead in this venture from now on." });
       onSaved(saved);
@@ -73,7 +77,16 @@ export function SetupSettingsForm({ ventureId, initial, onSaved }: { ventureId: 
     </div>
     <p className="-mt-2 text-xs leading-5 text-neutral-500">Messages sent from the app and ones you mark sent count the same. LinkedIn stays low to keep well under LinkedIn&apos;s own weekly invitation limit.</p>
     <label className="flex cursor-pointer items-start gap-2.5 rounded-xl border border-neutral-200 bg-white p-3 text-[13px] font-semibold leading-5 text-neutral-800"><input type="checkbox" checked={trackOpens} onChange={(event) => setTrackOpens(event.target.checked)} className="mt-0.5 h-4 w-4 shrink-0 accent-[var(--color-primary-700)]" /><span>Open tracking<span className="mt-0.5 block text-xs font-normal leading-5 text-neutral-500">Adds a tiny picture to first emails and follow-ups to see who opened them. Off is safer for a new domain: spam filters count it against you, and some mail apps open every picture by themselves, so opens are a rough guide.</span></span></label>
-    <div><span className="mb-1.5 block text-xs font-semibold text-neutral-600">Channels this venture uses</span><div role="group" aria-label="Channels" className="flex flex-wrap gap-1.5">{SALES_CHANNELS.map((channel) => <button key={channel} type="button" aria-pressed={channels.includes(channel)} onClick={() => setChannels(toggle(channels, channel))} className={chip(channels.includes(channel))}>{CHANNEL_LABEL[channel]}</button>)}</div>{channels.includes("instagram") && <p className="mt-1.5 text-xs leading-5 text-neutral-500">Instagram is for answering people who write to the venture&apos;s account first: Instagram doesn&apos;t let apps start a conversation.</p>}</div>
+    <div className="space-y-3 rounded-xl border border-neutral-200 bg-white p-3">
+      <div><span className="block text-[13px] font-semibold text-neutral-800">Under every first email and follow-up</span><span className="mt-0.5 block text-xs leading-5 text-neutral-500">US and Canadian law ask every sales email for a real postal address and a way to opt out (Canada&apos;s covers Instagram and LinkedIn messages too). A virtual office or mailbox address is fine. The app adds them under the signature; emails to leads in other countries get the opt-out line alone. A reply that only says &ldquo;no&rdquo; or &ldquo;unsubscribe&rdquo; puts the person on the do-not-contact list.</span></div>
+      <Field label="Business postal address"><textarea rows={2} maxLength={300} value={postalAddress} onChange={(event) => setPostalAddress(event.target.value)} placeholder="Street, city, PIN code, country" className={clsx(inputClass, "!h-auto py-2")} /></Field>
+      <Field label="Opt-out line"><input maxLength={200} value={optOutLine} onChange={(event) => setOptOutLine(event.target.value)} placeholder={DEFAULT_OPT_OUT_LINE} className={inputClass} /></Field>
+      <Field label="Leads with no country written down are in"><input maxLength={80} value={leadsCountry} onChange={(event) => setLeadsCountry(event.target.value)} placeholder="e.g. India (leave empty if leads can be in the US or Canada)" className={inputClass} /></Field>
+      <div><span className="mb-1 block text-xs font-semibold text-neutral-600">What it looks like</span><p className="whitespace-pre-line rounded-lg bg-neutral-50 px-3 py-2 text-xs leading-5 text-neutral-600">{coldEmailFooter({ postalAddress, optOutLine })}</p></div>
+      {!postalAddressLine({ postalAddress }) && <p className="text-xs font-semibold leading-5 text-amber-800">Until an address is set, the app sends no first emails or follow-ups to leads in the US or Canada{leadMarket({ country: leadsCountry }) === "other" ? "" : ", or whose country isn't written down"}, and holds Instagram and LinkedIn messages to Canada. For those leads with an Instagram profile or a person&apos;s LinkedIn profile (outside Canada), the autopilot writes a message you send by hand instead (Send by hand). Replies still go.</p>}
+    </div>
+    <div><span className="mb-1.5 block text-xs font-semibold text-neutral-600">Channels this venture uses</span><div role="group" aria-label="Channels" className="flex flex-wrap gap-1.5">{SALES_CHANNELS.map((channel) => <button key={channel} type="button" aria-pressed={channels.includes(channel)} onClick={() => setChannels(toggle(channels, channel))} className={chip(channels.includes(channel))}>{CHANNEL_LABEL[channel]}</button>)}</div>{channels.includes("instagram") && <p className="mt-1.5 text-xs leading-5 text-neutral-500">Instagram doesn&apos;t let apps start a conversation: the app answers people who write to the venture&apos;s account, and first messages are written for you to send by hand from your phone (Send by hand).</p>}</div>
+    <label className={clsx("flex items-start gap-2.5 rounded-xl border border-neutral-200 bg-white p-3 text-[13px] font-semibold leading-5 text-neutral-800", channels.includes("instagram") ? "cursor-pointer" : "opacity-60")}><input type="checkbox" checked={followUpOnInstagram && channels.includes("instagram")} disabled={!channels.includes("instagram")} onChange={(event) => setFollowUpOnInstagram(event.target.checked)} className="mt-0.5 h-4 w-4 shrink-0 accent-[var(--color-primary-700)]" /><span>Email first, then Instagram<span className="mt-0.5 block text-xs font-normal leading-5 text-neutral-500">{channels.includes("instagram") ? "When a first email gets no answer and the lead has an Instagram profile, the one follow-up is a short Instagram message you send by hand (Send by hand), not a second email. Leads without Instagram get the email follow-up as before." : "Switch Instagram on above to use this."}</span></span></label>
     <div>
       <span id="setup-approval" className="mb-1.5 block text-xs font-semibold text-neutral-600">Who approves messages?</span>
       <div role="radiogroup" aria-labelledby="setup-approval" className="grid gap-2 sm:grid-cols-2">{APPROVAL.map((option) => <button key={option.mode} type="button" role="radio" aria-checked={approval === option.mode} onClick={() => setApproval(option.mode)} className={clsx("rounded-xl border p-3 text-left transition-[background-color,border-color] duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary-600", approval === option.mode ? "border-primary-600 bg-primary-50" : "border-neutral-200 bg-white hover:bg-neutral-50")}><span className={clsx("block text-[13px] font-bold", approval === option.mode ? "text-primary-900" : "text-neutral-800")}>{option.title}</span><span className={clsx("mt-0.5 block text-xs leading-5", approval === option.mode ? "text-primary-800" : "text-neutral-500")}>{option.line}</span></button>)}</div>

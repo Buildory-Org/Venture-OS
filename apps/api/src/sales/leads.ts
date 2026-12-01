@@ -13,6 +13,7 @@ import { NEXT_ACTION_REMINDER, cancelNextActionReminders, notifyReply, syncNextA
 import { assertVentureOffer, defaultOfferId } from "./offers.js";
 import { assertClaudeMayMove, isExitStage, isWonStage, normalizeStage, planActivity, planStageChange, type DraftDiscard } from "./rules.js";
 import { calendarOf } from "./settings.js";
+import { stampRoutes } from "./reach/address-check.js";
 import { SUPPRESS_KEYS_VERSION, leadSuppressKeys, normalizeValue, optOutEntries, suppressionKey, type SuppressionKind } from "./suppression.js";
 import { localDay, startOfLocalDay } from "./workdays.js";
 
@@ -370,7 +371,7 @@ export async function createLead(ctx: SalesCtx, input: z.infer<typeof opportunit
   const now = new Date();
   const keys = leadSuppressKeys(fields);
   const doc = defined({
-    _id: randomUUID(), workspaceId, ventureId, ...fields, ...(offerId ? { offerId } : {}), ...(nextActionAt ? { nextActionAt: new Date(nextActionAt) } : {}), ...(expectedCloseAt ? { expectedCloseAt: new Date(expectedCloseAt) } : {}), ...(fields.stage === "lost" && !fields.lostReason ? { lostReason: "other" } : {}), ...(externalRef ? { externalRef } : {}),
+    _id: randomUUID(), workspaceId, ventureId, ...fields, contactRoutes: stampRoutes(fields.contactRoutes ?? [], null, ctx, now), ...(offerId ? { offerId } : {}), ...(nextActionAt ? { nextActionAt: new Date(nextActionAt) } : {}), ...(expectedCloseAt ? { expectedCloseAt: new Date(expectedCloseAt) } : {}), ...(fields.stage === "lost" && !fields.lostReason ? { lostReason: "other" } : {}), ...(externalRef ? { externalRef } : {}),
     suppressKeys: keys, suppressKeysV: SUPPRESS_KEYS_VERSION, ...(await suppressedBy(ctx, keys) ? { doNotContact: true } : {}), ...(isWonStage(fields.stage) ? { wonAt: now } : {}), createdAt: now, updatedAt: now,
   });
   try {
@@ -429,6 +430,8 @@ export async function updateLead(ctx: SalesCtx, lead: AppDocument, raw: z.infer<
   if (expectedCloseAt === null) $unset.expectedCloseAt = "";
   if (probability === null) $unset.probability = "";
   if (lostReason === null) $unset.lostReason = "";
+  // Who vouches for each email address (reach/address-check.ts): kept for addresses already there, set for new ones.
+  if (fields.contactRoutes !== undefined) $set.contactRoutes = stampRoutes(fields.contactRoutes, lead, ctx, now);
   if (fields.companyName !== undefined || fields.website !== undefined || fields.contactRoutes !== undefined) {
     const keys = leadSuppressKeys({ companyName: fields.companyName ?? lead.companyName, website: fields.website ?? lead.website, contactRoutes: fields.contactRoutes ?? lead.contactRoutes });
     $set.suppressKeys = keys;

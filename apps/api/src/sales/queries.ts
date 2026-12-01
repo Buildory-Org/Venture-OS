@@ -2,12 +2,12 @@
 // the draft queues. Filters run in MongoDB; the few rules that need several collections (drafts and their plays) run in code.
 import type { Document } from "mongodb";
 import type { z } from "zod";
-import { EXIT_STAGES, OPEN_DRAFT_STATUSES, PRE_CONTACT_STAGES, SALES_STAGES, VERSIONED_DRAFT_PURPOSES, WON_STAGES, LEGACY_STAGE_MAP, type leadFacetsQuerySchema, type leadListQuerySchema } from "@venture-studio/contracts";
+import { EXIT_STAGES, HAND_CHANNELS, OPEN_DRAFT_STATUSES, PRE_CONTACT_STAGES, SALES_STAGES, VERSIONED_DRAFT_PURPOSES, WON_STAGES, LEGACY_STAGE_MAP, type leadFacetsQuerySchema, type leadListQuerySchema } from "@venture-studio/contracts";
 import type { AppDocument } from "../db.js";
 import { AppError } from "../errors.js";
-import { canSeeVenture, ventureScope } from "./access.js";
+import { canEditLead, canSeeVenture, ventureScope } from "./access.js";
 import type { SalesCtx } from "./ctx.js";
-import { MESSAGE_KINDS, approvalNeed, canSendNow, decidedWhatsapp, isOpenDraft, needsPersonApproval } from "./drafts.js";
+import { MESSAGE_KINDS, MESSAGE_WAITS_FOR_ADDRESS, approvalNeed, canSendNow, decidedWhatsapp, isOpenDraft, needsPersonApproval, sendBlocker } from "./drafts.js";
 import { sendTargetsFor, shownSendState } from "./channels/dispatch.js";
 import { settingsFor } from "./ctx.js";
 import { leadCard, leadJson, leadSummary, present, whyFor } from "./present.js";
@@ -15,7 +15,7 @@ import { offerClause, offerNames } from "./offers.js";
 import { leadTotals } from "./revenue.js";
 import { OUTBOUND_KINDS } from "./rules.js";
 import { calendarOf } from "./settings.js";
-import { SALES_TZ, endOfLocalDay } from "./workdays.js";
+import { SALES_TZ, endOfLocalDay, startOfLocalDay } from "./workdays.js";
 
 const LIST_LIMIT = 20;
 const DAY_MS = 86_400_000;
@@ -252,6 +252,45 @@ export async function getDraftWithLead(ctx: SalesCtx, id: string) {
   if (!row || !canSeeVenture(ctx.actor, row.lead.ventureId)) throw new AppError(404, "NOT_FOUND", "Draft not found");
   const [{ approval }, versions, targets] = await Promise.all([approvalContext(ctx, [row]), versionsOf(ctx, [row]), targetsOf(ctx, [row])]);
   return draftWithLead(row, approval(row), versions, targets);
+}
+
+// ---- Send by hand ----------------------------------------------------------------------------------------------------------
+
+const HAND_LIMIT = 50;
+/**
+ * Send by hand (docs/sales-channels.md section 3f): the Instagram and LinkedIn first messages and follow-ups that are ready for this person to
+ * send now (passed review, no approval waiting: the "ready to send" rule; or ready but waiting for the venture's postal address, a lead in
+ * Canada), on leads they may send for (their own leads, or any in a venture
+ * they head), not on the do-not-contact list: follow-ups first, then oldest first, at most 50. And per venture in the list (or the one
+ * asked for): today's sends on each channel by this person against the venture's daily cap (counted like the caps: since local midnight),
+ * whether the venture uses the channel, and its postal address.
+ */
+export async function listHandSends(ctx: SalesCtx, query: { ventureId?: string | undefined }, now = new Date()) {
+  const scope = ventureScope(ctx.actor, query.ventureId);
+  if (!scope) return { items: [], ventures: [] };
+  const rows = await ctx.db.collection("sales_drafts").aggregate<DraftRow>([
+    { $match: { workspaceId: ctx.workspaceId, status: "ready", channel: { $in: [...HAND_CHANNELS] }, purpose: { $in: ["first_touch", "follow_up"] }, ...scope } },
+    { $lookup: { from: "opportunities", localField: "leadId", foreignField: "_id", as: "lead" } }, { $unwind: "$lead" },
+    { $match: { "lead.deletedAt": null, "lead.doNotContact": { $ne: true } } },
+    { $sort: { updatedAt: 1, _id: 1 } }, { $limit: 1_000 },
+  ]).toArray();
+  const theirs = rows.filter((row) => canEditLead(ctx.actor, row.lead));
+  const { plays, settings, approval } = await approvalContext(ctx, theirs);
+  // Ready to send, or ready but for the venture's postal address (a lead in Canada): the page shows those as waiting for it.
+  const ready = theirs.filter((row) => { const blocker = sendBlocker(row, row.lead, plays.get(String(row.playId)), settings.get(String(row.ventureId))); return blocker === undefined || blocker === MESSAGE_WAITS_FOR_ADDRESS; })
+    .sort((a, b) => Number(b.purpose === "follow_up") - Number(a.purpose === "follow_up")).slice(0, HAND_LIMIT);
+  const versions = await versionsOf(ctx, ready);
+  const ventureIds = [...new Set([...(query.ventureId ? [query.ventureId] : []), ...ready.map((row) => String(row.ventureId))])];
+  const ventures = await Promise.all(ventureIds.map(async (ventureId) => {
+    const venture = settings.get(ventureId) ?? await settingsFor(ctx, ventureId);
+    const sent = await ctx.db.collection("sales_activities").aggregate<{ _id: string; n: number }>([
+      { $match: { workspaceId: ctx.workspaceId, ventureId, actorId: ctx.actor.id, direction: "out", kind: { $in: [...HAND_CHANNELS] }, at: { $gte: startOfLocalDay(now, venture.timezone) } } },
+      { $group: { _id: "$kind", n: { $sum: 1 } } },
+    ]).toArray();
+    const used = new Map(sent.map((row) => [String(row._id), row.n]));
+    return { ventureId, postalAddress: venture.postalAddress, leadsCountry: venture.leadsCountry, channels: HAND_CHANNELS.map((channel) => ({ channel, allowed: venture.allowedChannels.includes(channel), used: used.get(channel) ?? 0, cap: venture.dailyCaps[channel] })) };
+  }));
+  return { items: ready.map((row) => draftWithLead(row, approval(row), versions)), ventures };
 }
 
 // ---- What Claude can write next -------------------------------------------------------------------------------------------

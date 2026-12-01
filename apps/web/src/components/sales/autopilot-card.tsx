@@ -20,7 +20,7 @@ export type AutopilotWriter = { id: string; name: string };
 
 const STEPS: { key: StepKey; title: string; line: string }[] = [
   { key: "judge", title: "Judge new leads", line: "Reads each new company's own site and says whether it fits the offer, quoting the page." },
-  { key: "write", title: "Write first emails", line: "Writes the first email for each lead worth contacting." },
+  { key: "write", title: "Write first messages", line: "Writes the first message for each lead worth contacting: an email, or an Instagram or LinkedIn message you send by hand when email can't reach them." },
   { key: "review", title: "Check every draft", line: "A separate pass checks each message against the offer's rules before a person sees it." },
   { key: "followUps", title: "Write the one follow-up", line: "One follow-up when nobody replied, then it stops." },
   { key: "replies", title: "Sort replies and draft answers", line: "Sorts each reply and drafts an answer for a person to send. Opt-outs go on the do-not-contact list at once." },

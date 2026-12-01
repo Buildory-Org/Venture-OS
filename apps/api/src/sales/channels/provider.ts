@@ -25,6 +25,10 @@ export type SendRequest = {
   idempotencyKey: string;
   /** Email with open tracking on (opens.ts): the address of the 1-pixel picture its HTML part carries. */
   trackUrl?: string;
+  /** Email, a first message or follow-up: the venture's opt-out line and postal address, written under the signature (section 3d). */
+  footer?: string;
+  /** Email, a first message or follow-up: where an "unsubscribe" goes (the List-Unsubscribe header), as a mailto: address. */
+  unsubscribe?: string;
 };
 
 /**

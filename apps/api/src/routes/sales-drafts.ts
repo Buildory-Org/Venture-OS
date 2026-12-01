@@ -15,7 +15,7 @@ import { notifyApprovalNeeded } from "../sales/notify.js";
 import { startOfLocalDay } from "../sales/workdays.js";
 import { REPLACED_BY_OWN_REPLY, applyActivity, claimSendSlot, closeOtherVersions, defined, isCappedChannel, loadLead, markHandled, openSiblings, payloadHash, requireLeadEditor, siblingRefusal, versionBlocker } from "../sales/leads.js";
 import { leadJson, present } from "../sales/present.js";
-import { getDraftWithLead, listDrafts, versionsOf } from "../sales/queries.js";
+import { getDraftWithLead, listDrafts, listHandSends, versionsOf } from "../sales/queries.js";
 
 const draftsQuerySchema = z.object({ ventureId: idSchema.optional(), status: z.string().max(200).optional(), owner: z.union([z.literal("me"), idSchema]).optional(), limit: z.coerce.number().int().min(1).max(500).default(100) });
 const ok = (data: unknown) => ({ ok: true, data });
@@ -102,6 +102,12 @@ export function salesDraftRoutes(database: Database): Router {
 
   router.get("/drafts", async (req, res) => {
     res.json(ok((await listDrafts(salesCtx(database, req), draftsQuerySchema.parse(req.query))).map((row) => shownSendState(row))));
+  });
+
+  // Send by hand: the Instagram and LinkedIn messages ready for this person to send from their phone, with today's counts (queries.ts).
+  router.get("/hand-sends", async (req, res) => {
+    const query = z.object({ ventureId: idSchema.optional() }).parse(req.query);
+    res.json(ok(await listHandSends(salesCtx(database, req), query)));
   });
 
   // One draft, shaped like a list row (lead summary, whether it waits for a person's approval): anyone who can open the lead's venture.

@@ -11,7 +11,8 @@
 // may edit the lead, the message rules, what was already written) checked first, in the queries themselves where it can be.
 import { randomUUID } from "node:crypto";
 import { hostname } from "node:os";
-import { findRunInputSchema, OPEN_DRAFT_STATUSES } from "@venture-studio/contracts";
+import type { Document } from "mongodb";
+import { CANADA_TEXT, US_CANADA_OR_NO_COUNTRY, US_OR_CANADA_TEXT, findRunInputSchema, leadMarket, OPEN_DRAFT_STATUSES, postalAddressLine } from "@venture-studio/contracts";
 import { atomic, type AppDocument, type Database } from "../../db.js";
 import { AppError } from "../../errors.js";
 import { isHeadOf } from "../access.js";
@@ -36,7 +37,9 @@ import { offerContext } from "./prompt.js";
 import { applySort, checkReply, replyAnswerSchema, replyPrompt } from "./replies.js";
 import { checkReview, draftProblems, reviewAnswerSchema, reviewPrompt, reviewerSession, saveReview } from "./review.js";
 import { STATE, runAsActor, type AutopilotEnv } from "./status.js";
-import { checkMessage, createDraft, firstMessagePrompt, fixPrompt, followUpPrompt, isAutopilotWriter, messageAnswerSchema, messageBlocker, reviseDraft, writerSession, type Purpose } from "./write.js";
+import { LINKEDIN_PERSON, WRITE_CHANNELS, checkMessage, firstChannelOf, messageReserve, createDraft, firstMessagePrompt, fixPrompt, followUpPrompt, isAutopilotWriter, messageAnswerSchema, messageBlocker, pickChannel, reviseDraft, writerSession, type Purpose, type WriteChannel } from "./write.js";
+import { footerBlocker } from "../channels/dispatch.js";
+import { unprovenReason } from "../reach/address-check.js";
 
 /** The autopilot runs in the API process when SALES_AUTOPILOT is on, never under the test runner (tests call runOnce themselves). */
 export const autopilotEnabled = (config: { SALES_AUTOPILOT: "on" | "off"; NODE_ENV: string }) => config.SALES_AUTOPILOT === "on" && config.NODE_ENV !== "test";
@@ -47,6 +50,8 @@ export const LEASE_MS = 5 * 60_000;
 export const PASS_LIMITS = { replies: 10, review: 10, fix: 5, followUps: 5, firstMessages: 5, judge: 5 } as const;
 /** Rounds of the reviewer's fixes before a draft stays for a person. */
 export const MAX_FIX_ROUNDS = 2;
+/** How long a lead no channel can reach steps aside (unless it changes meanwhile). */
+const NO_CHANNEL_WAIT_MS = 24 * 60 * 60_000;
 const CALL_TOKENS = 16_000;
 const CALL_TIMEOUT_MS = 180_000;
 /** One id per process: two containers share a hostname and PID 1, so the lease must tell them apart. */
@@ -284,13 +289,14 @@ export function createAutopilot(options: AutopilotOptions): Autopilot {
       // 3. Fixes: the autopilot's own drafts the reviewer sent back, up to MAX_FIX_ROUNDS; after that they stay for a person. The round is
       // counted before the rewrite is asked for, so a rewrite that fails (or breaks a rule) still uses it up.
       if (auto.write && modelReady) {
-        const sentBack = await drafts.find({ workspaceId, ventureId, status: "needs_changes", channel: "email", sendLock: null, authorSessionId: /^auto-w:/, autoRevisions: { $not: { $gte: MAX_FIX_ROUNDS } }, ...onMyLeads, ...triable(now()) }).sort({ updatedAt: 1, _id: 1 }).limit(PASS_LIMITS.fix).toArray();
+        const sentBack = await drafts.find({ workspaceId, ventureId, status: "needs_changes", channel: { $in: [...WRITE_CHANNELS] }, sendLock: null, authorSessionId: /^auto-w:/, autoRevisions: { $not: { $gte: MAX_FIX_ROUNDS } }, ...onMyLeads, ...triable(now()) }).sort({ updatedAt: 1, _id: 1 }).limit(PASS_LIMITS.fix).toArray();
         for (const draft of sentBack) await each("fix", drafts, draft, async (on) => {
           if (!isAutopilotWriter(draft.authorSessionId)) return;
           const lead = await leads.findOne({ _id: draft.leadId, ...live });
           if (!lead) return;
           const others = (await leadDrafts(lead._id)).filter((item) => item._id !== draft._id);
-          if (messageBlocker(lead, others, draft.purpose as Purpose, settings, typeof draft.inReplyTo === "string" ? draft.inReplyTo : undefined)) return;
+          const channel = draft.channel as WriteChannel;
+          if (messageBlocker(lead, others, draft.purpose as Purpose, settings, typeof draft.inReplyTo === "string" ? draft.inReplyTo : undefined, channel)) return;
           const offer = await offerContext(db, workspaceId, lead);
           if (!offer) return;
           const round = Number(draft.autoRevisions ?? 0) + 1;
@@ -298,43 +304,62 @@ export function createAutopilot(options: AutopilotOptions): Autopilot {
           if (!counted.modifiedCount) return;
           let answer;
           try {
-            answer = await ask({ event: "sales.autopilot.fix", schema: messageAnswerSchema, ...fixPrompt(lead, offer, draft, Array.isArray(draft.review?.issues) ? draft.review.issues.map(String) : []) }, on);
+            answer = await ask({ event: "sales.autopilot.fix", schema: messageAnswerSchema, ...fixPrompt(lead, offer, draft, Array.isArray(draft.review?.issues) ? draft.review.issues.map(String) : [], messageReserve(lead, channel, settings)) }, on);
           } catch (error) {
             // No call was made, or the failure was about us: the round is given back with the try.
             if (error instanceof BudgetSpent || error instanceof Pause || error instanceof Stop || error instanceof Skip) await drafts.updateOne({ _id: draft._id, autoRevisions: round }, round > 1 ? { $set: { autoRevisions: round - 1 } } : { $unset: { autoRevisions: "" } });
             throw error;
           }
-          const message = checkMessage(answer, draft.purpose as Purpose);
+          const message = checkMessage(answer, draft.purpose as Purpose, channel, messageReserve(lead, channel, settings));
           if ("problem" in message) throw new ItemError("rule_broken", message.problem);
           await reviseDraft(ctx, draft, { ...message, sessionId: writerSession(), round });
         });
       }
 
-      // 4 and 5. The one follow-up when it is due, then first messages for recommended leads: email only, inside the day's lead limit.
+      // 4 and 5. The one follow-up when it is due, then first messages for recommended leads, inside the day's lead limit: by email, or as
+      // an Instagram or LinkedIn message a person sends by hand when email can't reach the lead (pickChannel).
       const write = async (purpose: "follow_up" | "first_touch", candidates: AppDocument[], most: number) => {
         let written = 0;
         for (const lead of candidates) {
           if (written >= most || paused || !(await room())) break;
           await each(purpose, leads, lead, async (on) => {
-            if (messageBlocker(lead, await leadDrafts(lead._id), purpose, settings)) return;
+            const leadsDrafts = await leadDrafts(lead._id);
+            const channel = pickChannel(lead, leadsDrafts, purpose, settings);
+            // No channel can reach it now (the query's filter is close, not exact): it steps aside for a day, or until the lead changes,
+            // without using a try, so it can't hold a place among the candidates every pass.
+            if (!channel) { await leads.updateOne({ _id: lead._id, updatedAt: lead.updatedAt }, { $set: { "autopilot.at": now(), "autopilot.nextTryAt": new Date(now().getTime() + NO_CHANNEL_WAIT_MS), "autopilot.step": "no_channel" } }); return; }
+            if (messageBlocker(lead, leadsDrafts, purpose, settings, undefined, channel)) return;
             // Its address bounced, was refused or takes no mail (channels/mailbox-guard.ts): nothing is written until a person adds another.
-            if (await addressBlocker(ctx, { channel: "email", purpose }, lead)) return;
+            if (channel === "email" && await addressBlocker(ctx, { channel: "email", purpose }, lead)) return;
             const offer = await offerContext(db, workspaceId, lead);
             if (!offer) return;
             const verdict = await verdictOf(lead);
-            const prompt = purpose === "first_touch" ? firstMessagePrompt(lead, offer, verdict) : followUpPrompt(lead, offer, verdict, await lastSent(lead._id));
+            const reserve = messageReserve(lead, channel, settings);
+            const prompt = purpose === "first_touch" ? firstMessagePrompt(lead, offer, verdict, channel, reserve) : followUpPrompt(lead, offer, verdict, await lastSent(lead._id), channel, reserve, firstChannelOf(leadsDrafts));
             written++;
             const answer = await ask({ event: `sales.autopilot.${purpose}`, schema: messageAnswerSchema, ...prompt }, on, { leadWork: true });
-            const message = checkMessage(answer, purpose);
+            const message = checkMessage(answer, purpose, channel, reserve);
             if ("problem" in message) throw new ItemError("rule_broken", message.problem);
-            await createDraft(ctx, String(lead._id), { purpose, ...message, sessionId: writerSession() });
+            await createDraft(ctx, String(lead._id), { purpose, channel, ...message, sessionId: writerSession() });
             await count(purpose === "first_touch" ? { written: 1 } : { followUps: 1 });
           });
         }
       };
-      const contactable = { ...live, ...mine, ...withPacket, doNotContact: { $ne: true }, needsYou: { $ne: true }, "verdict.decision": "recommend", "verdict.overridden": { $ne: true }, "verdict.via": { $ne: "app" }, "contactRoutes.kind": "email" };
-      if (auto.followUps && modelReady) await write("follow_up", await leads.find({ ...contactable, stage: "contacted", followUpDueAt: { $lte: now() }, _id: { $nin: await writtenFor("follow_up") }, ...triable(now()) }).sort({ followUpDueAt: 1, _id: 1 }).limit(PASS_LIMITS.followUps * 4).toArray(), PASS_LIMITS.followUps);
-      if (auto.write && modelReady) await write("first_touch", await leads.find({ ...contactable, stage: "approved_for_contact", _id: { $nin: await writtenFor("first_touch") }, ...triable(now()) }).sort({ updatedAt: 1, _id: 1 }).limit(PASS_LIMITS.firstMessages * 4).toArray(), PASS_LIMITS.firstMessages);
+      // Only leads a channel the venture uses can reach (pickChannel's rules, as a query, so leads nothing can be written to never fill the
+      // candidates): an email address (while there is no postal address, only for a lead whose country is written down and is neither the
+      // US nor Canada); an Instagram profile; a LinkedIn profile of a person (each not to Canada while there is no postal address).
+      // A lead with no country is where the venture says its leads are (`leadsCountry`), when it says so.
+      const hasAddress = Boolean(postalAddressLine(settings));
+      const homeElsewhere = leadMarket({ country: settings.leadsCountry }) === "other";
+      const notCanada: Document = hasAddress ? {} : { country: { $not: CANADA_TEXT } };
+      const routes: Document[] = [];
+      if (settings.allowedChannels.includes("email")) routes.push(hasAddress ? { "contactRoutes.kind": "email" } : { "contactRoutes.kind": "email", country: homeElsewhere ? { $not: US_OR_CANADA_TEXT } : { $type: "string", $not: US_CANADA_OR_NO_COUNTRY } });
+      if (settings.allowedChannels.includes("instagram")) routes.push({ "contactRoutes.kind": "instagram", ...notCanada });
+      if (settings.allowedChannels.includes("linkedin")) routes.push({ contactRoutes: { $elemMatch: { kind: "linkedin", value: LINKEDIN_PERSON } }, ...notCanada });
+      const reachable: Document = routes.length ? { $or: routes } : { _id: { $in: [] } };
+      const contactable = { ...live, ...mine, ...withPacket, doNotContact: { $ne: true }, needsYou: { $ne: true }, "verdict.decision": "recommend", "verdict.overridden": { $ne: true }, "verdict.via": { $ne: "app" } };
+      if (auto.followUps && modelReady) await write("follow_up", await leads.find({ $and: [{ ...contactable, stage: "contacted", followUpDueAt: { $lte: now() }, _id: { $nin: await writtenFor("follow_up") }, ...triable(now()) }, reachable] }).sort({ followUpDueAt: 1, _id: 1 }).limit(PASS_LIMITS.followUps * 4).toArray(), PASS_LIMITS.followUps);
+      if (auto.write && modelReady) await write("first_touch", await leads.find({ $and: [{ ...contactable, stage: "approved_for_contact", _id: { $nin: await writtenFor("first_touch") }, ...triable(now()) }, reachable] }).sort({ updatedAt: 1, _id: 1 }).limit(PASS_LIMITS.firstMessages * 4).toArray(), PASS_LIMITS.firstMessages);
 
       // 6. Judge new leads: the server reads the company's own site; a site that can't be read, or a website that isn't a web address, is
       // held without a model call (with a try counted, so a hold that can't be saved isn't re-read every minute).
@@ -404,16 +429,20 @@ export function createAutopilot(options: AutopilotOptions): Autopilot {
       // 8. Queue (mode "automatic" only): emails that passed review in a play whose first batch a head approved, on a venture that does not
       // ask for a person on every message, that no person took back (`queueHold`). The sender is the person it works as (their standing
       // instruction): enqueue checks the rest.
+      // A lead whose email waits for the venture's postal address (US, Canada or country unknown, with no address set: section 3d) or whose
+      // address isn't proven yet is passed over (not tried every round), so the next 20 that can go are queued.
       if (auto.send === "automatic" && settings.approvalMode !== "person_approves_every_message") {
-        const ready = await drafts.find({ workspaceId, ventureId, status: "ready", channel: "email", purpose: { $in: ["first_touch", "follow_up"] }, sendQueue: null, sendLock: null, queueHold: null, authorVia: "claude", "review.result": "pass", "review.via": "claude", playId: { $type: "string" }, ...onMyLeads }).sort({ updatedAt: 1, _id: 1 }).limit(20).toArray();
+        const ready = await drafts.find({ workspaceId, ventureId, status: "ready", channel: "email", purpose: { $in: ["first_touch", "follow_up"] }, sendQueue: null, sendLock: null, queueHold: null, authorVia: "claude", "review.result": "pass", "review.via": "claude", playId: { $type: "string" }, ...onMyLeads }).sort({ updatedAt: 1, _id: 1 }).limit(200).toArray();
         const person: SalesCtx = { ...ctx, via: "app" };
+        let tried = 0;
         for (const draft of ready) {
           if (stopped) throw new Stop();
           try {
             const play = await db.collection("sales_plays").findOne({ _id: draft.playId, workspaceId, ventureId });
             if (!play || play.firstBatchReviewed !== true || needsPersonApproval(draft, play, settings)) continue;
             const lead = await leads.findOne({ _id: draft.leadId, ...live });
-            if (!lead) continue;
+            if (!lead || unprovenReason(lead) || footerBlocker(settings, "email", draft.purpose, lead)) continue;
+            if (++tried > 20) break;
             const result = await enqueue(person, env, draft, lead, { auto: true, now: now() });
             if (result.queued) await count({ queued: 1 });
             else log({ level: "info", event: "sales.autopilot.not_queued", ventureId, id: String(draft._id), code: "refused" });

@@ -19,6 +19,7 @@ import { leadMatchFilter } from "./queries.js";
 import { isExitStage, isPreContactStage, isWonStage, normalizeStage } from "./rules.js";
 import { SUPPRESS_KEYS_VERSION, extractEmails, extractPhones, leadSuppressKeys, normalizePhone, sameCity } from "./suppression.js";
 import { SALES_TZ } from "./workdays.js";
+import { stampRoutes } from "./reach/address-check.js";
 
 // ---- Bulk edits -----------------------------------------------------------------------------------------------------------
 
@@ -560,7 +561,7 @@ export async function commitImport(ctx: SalesCtx, input: ImportCommitInput): Pro
     const now = new Date();
     const importing = rows.filter((row) => row.lead && (row.status === "ok" || (input.importDuplicates && row.status === "duplicate")));
     const docs = importing.map((row) => defined({
-      _id: importLeadId(recordId, row.row), workspaceId: ctx.workspaceId, ventureId: input.ventureId, ...row.lead!, pipelineId, suppressKeys: row.keys, suppressKeysV: SUPPRESS_KEYS_VERSION, importBatchId: batchId, createdAt: now, updatedAt: now,
+      _id: importLeadId(recordId, row.row), workspaceId: ctx.workspaceId, ventureId: input.ventureId, ...row.lead!, contactRoutes: stampRoutes((row.lead!.contactRoutes ?? []) as { kind: string; value: string }[], null, { via: "import", channel: ctx.channel }, now), pipelineId, suppressKeys: row.keys, suppressKeysV: SUPPRESS_KEYS_VERSION, importBatchId: batchId, createdAt: now, updatedAt: now,
     }));
     // A commit that died part way left some of these leads already made, under the same ids: those are skipped, never added twice.
     let created = 0;

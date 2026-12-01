@@ -1,7 +1,7 @@
 // Draft state machine: draft -> in_review -> ready | needs_changes; edits return to in_review; sent, vetoed and discarded end it.
 // Written by Claude or a person, reviewed in a separate pass, sent by a person (docs/sales-dealflow.md sections 1 and 5). One exception: a
 // reply a person writes in the app is ready at once, approved by them (`isOwnReply`), and their edits keep it ready.
-import { OPEN_DRAFT_STATUSES, PRE_CONTACT_STAGES, placeholderIn } from "@venture-studio/contracts";
+import { OPEN_DRAFT_STATUSES, PRE_CONTACT_STAGES, addressMissing, placeholderIn } from "@venture-studio/contracts";
 import type { AppDocument } from "../db.js";
 import { AppError } from "../errors.js";
 import type { Via } from "./access.js";
@@ -99,7 +99,11 @@ export function changedSince(draft: AppDocument, expected: string | undefined): 
 export const channelOf = (draft: Record<string, any>): string => (draft.channel === "call_opener" ? "call" : String(draft.channel));
 
 /** Why a draft cannot be marked sent right now, or undefined when it can. */
-export function sendBlocker(draft: AppDocument, lead: AppDocument, play: AppDocument | null | undefined, settings?: Pick<SalesSettings, "approvalMode" | "allowedChannels">): string | undefined {
+/** An Instagram or LinkedIn first message or follow-up to a lead in Canada while the venture has no postal address (docs/sales-channels.md 3d). */
+export const MESSAGE_WAITS_FOR_ADDRESS = "This lead is in Canada, whose law asks every sales message, Instagram and LinkedIn too, for the sender's postal address and a way to opt out: add the address in Sales settings first";
+type SendSettings = Pick<SalesSettings, "approvalMode" | "allowedChannels"> & Partial<Pick<SalesSettings, "postalAddress" | "leadsCountry">>;
+
+export function sendBlocker(draft: AppDocument, lead: AppDocument, play: AppDocument | null | undefined, settings?: SendSettings): string | undefined {
   if (draft.status === "sent") return "This draft was already marked sent";
   if (draft.status !== "ready") return "Only a ready draft (one that passed review, or a person's own reply) can be marked sent";
   if (draft.channel === "call_opener") return "A call opener is a script for call mode: it cannot be marked sent";
@@ -109,12 +113,13 @@ export function sendBlocker(draft: AppDocument, lead: AppDocument, play: AppDocu
   if (lead.doNotContact) return "This lead is on the do-not-contact list";
   if (draft.channel === "whatsapp" && !lead.whatsappOptIn) return "No WhatsApp message goes out before the lead opts in (they message first, or say yes on a call or by email)";
   if (settings && !settings.allowedChannels.includes(channelOf(draft) as never)) return `This venture does not use ${channelOf(draft)} for outreach (see its sales settings)`;
+  if (settings && (draft.channel === "instagram" || draft.channel === "linkedin") && (draft.purpose === "first_touch" || draft.purpose === "follow_up") && addressMissing(settings, lead, "message")) return MESSAGE_WAITS_FOR_ADDRESS;
   if (needsPersonApproval(draft, play, settings)) return settings?.approvalMode === "person_approves_every_message" ? "This venture needs a person's approval for every message before it is sent" : "The first batch of a play needs a person's approval before it is sent";
   return undefined;
 }
 
 /** What the Overview's "ready to send" list shows: ready, approved where needed, and sendable to this lead. */
-export const canSendNow = (draft: AppDocument, lead: AppDocument, play: AppDocument | null | undefined, settings?: Pick<SalesSettings, "approvalMode" | "allowedChannels">) => sendBlocker(draft, lead, play, settings) === undefined;
+export const canSendNow = (draft: AppDocument, lead: AppDocument, play: AppDocument | null | undefined, settings?: SendSettings) => sendBlocker(draft, lead, play, settings) === undefined;
 
 /** The status after a review: pass -> ready, fail -> needs_changes. Throws when the draft is not waiting for review or the review comes from the writing session. */
 export function reviewOutcome(draft: AppDocument, input: { result: "pass" | "fail"; sessionId?: string | undefined }, via: Via): "ready" | "needs_changes" {

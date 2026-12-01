@@ -67,6 +67,7 @@ is a whole step: do all of it, then report.
 | what an offer says, who it is for, its gates or price ("we also sell …", "change the offer") | `propose_offer` (see `reference/formats.md`) |
 | follow-ups, reply text | `steps/draft.md` |
 | "they replied", "log: …", a call happened | `steps/replies.md` |
+| "send today's Instagram list from Chrome", "send N from Chrome" | `steps/instagram-chrome.md` (only when asked in this chat, with a yes to that batch) |
 | the weekly review, "how did we do", what is working | `steps/weekly.md` |
 
 A prompt that needs something no tool does (sorting the type of a reply that arrived by itself, sending, approving, confirming
@@ -85,7 +86,8 @@ Read the step file in full before acting. `reference/formats.md` lists the field
   once, so the person can choose; when one is sent (through a connected account or by hand), the app closes the others. Write the
   WhatsApp version only for a lead that opted in, and never a second version on the same channel (revise the waiting one).
 - **You never send.** Draft with `save_draft`; the person sends it in the app (through their connected mailbox or the venture's
-  WhatsApp number, or by hand and marks it sent). Never deliver a message in chat
+  WhatsApp number, or by hand and marks it sent). One exception: Instagram messages on Send by hand, typed in the person's own
+  Chrome when they ask in this chat and say yes to that batch (`steps/instagram-chrome.md`). Never deliver a message in chat
   instead of saving it. Approvals (plays, brain items, drafts), verdict overrides, WhatsApp consent, won deals and reopening
   closed leads are people's decisions in the app: when a tool refuses one, say so in one sentence and give the app link.
 - **Owner approves the rules.** New rules for an offer (`propose_offer`: the whole packet, never a patch), shared notes

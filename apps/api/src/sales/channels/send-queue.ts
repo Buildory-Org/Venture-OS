@@ -29,8 +29,9 @@ import { calendarOf, loadSettings } from "../settings.js";
 import { WORK_START_HOUR, inWorkingWindow, localDay, localMoment, nextWorkingDate } from "../workdays.js";
 import { missingSecrets, usableAccounts, type ChannelEnv } from "./accounts.js";
 import { pickMailbox } from "./pool.js";
-import { STALE_SEND_MS, SendCapReached, SendFailed, flipStaleSend, sendDraftThrough } from "./dispatch.js";
+import { STALE_SEND_MS, SendCapReached, SendFailed, flipStaleSend, footerBlocker, sendDraftThrough } from "./dispatch.js";
 import { DNS_RECHECK_MS, PASSWORD_PAUSE_MS, SLOW_DOWN_PAUSE_MS, addressBlocker, canReceiveMail, guardOf, noteBadAddress, pauseMailbox, pausedNow, recordsProblem, senderRecordsFor, spaceMailbox } from "./mailbox-guard.js";
+import { unprovenReason } from "../reach/address-check.js";
 
 /** The queue worker runs in the API process when SALES_AUTOPILOT is on, never under the test runner. */
 export const sendQueueEnabled = (config: { SALES_AUTOPILOT: "on" | "off"; NODE_ENV: string }) => config.SALES_AUTOPILOT === "on" && config.NODE_ENV !== "test";
@@ -55,6 +56,8 @@ export const defaultGapMs = () => 4 * 60_000 + Math.floor(Math.random() * 6 * 60
 /** The shortest wait between two of one sender's emails when they go from different mailboxes of the pool. */
 const MIN_SENDER_GAP_MS = 60_000;
 /** A mailbox whose send failed rests this long before the rotation picks it again. */
+/** A queued email whose venture has no postal address yet, or whose address isn't proven yet, is looked at again after this long. */
+export const NOT_YET_WAIT_MS = 60 * 60_000;
 export const FAILED_MAILBOX_REST_MS = 30 * 60_000;
 
 /** Why a draft on another channel isn't queued, in the words the person sees. */
@@ -116,9 +119,13 @@ export async function enqueueDraft(ctx: SalesCtx, env: ChannelEnv, draft: AppDoc
   try { requireLeadEditor(ctx, lead, "send this draft"); } catch (error) { return refuse(reasonOf(error)); }
   const ventureId = String(lead.ventureId);
   const play = typeof draft.playId === "string" ? await ctx.db.collection("sales_plays").findOne({ _id: draft.playId, workspaceId: ctx.workspaceId }) : null;
-  const blocker = sendBlocker(draft, lead, play, await settingsFor(ctx, ventureId)) ?? await versionBlocker(ctx, draft);
+  const ventureSettings = await settingsFor(ctx, ventureId);
+  const blocker = sendBlocker(draft, lead, play, ventureSettings) ?? footerBlocker(ventureSettings, draft.channel, draft.purpose, lead) ?? await versionBlocker(ctx, draft);
   if (blocker) return refuse(blocker);
   if (!hasEmail(lead)) return refuse("This lead has no email address: add one to the lead first");
+  // Only an address the app saw on its page, or a person vouched for, goes out from the queue (reach/address-check.ts).
+  const unproven = unprovenReason(lead);
+  if (unproven) return refuse(unproven);
   // An address that bounced, was refused or takes no mail is never queued again (mailbox-guard.ts).
   const badAddress = await addressBlocker(ctx, draft, lead);
   if (badAddress) return refuse(badAddress);
@@ -235,8 +242,8 @@ export function createSendQueue(options: SendQueueOptions): SendQueue {
   }
 
   /** Only this email waits (it keeps its mailbox while the sender's other emails go from the pool's other mailboxes). */
-  async function waitThis(draft: AppDocument, entry: QueueEntry, until: Date) {
-    await drafts.updateOne({ _id: draft._id, "sendQueue.at": entry.at }, { $set: { "sendQueue.notBefore": until } });
+  async function waitThis(draft: AppDocument, entry: QueueEntry, until: Date, why?: string) {
+    await drafts.updateOne({ _id: draft._id, "sendQueue.at": entry.at }, { $set: { "sendQueue.notBefore": until, ...(why ? { "sendQueue.lastError": why.slice(0, 300) } : {}) } });
   }
 
   /** Held: the autopilot's automatic step never queues it again (a person still can, which lifts the hold). */
@@ -327,6 +334,10 @@ export function createSendQueue(options: SendQueueOptions): SendQueue {
     try { lead = await loadLead(ctx, String(draft.leadId)); }
     catch { return remove(draft, entry, "The lead was deleted, or the sender can no longer open it", at); }
     if (time(draft.updatedAt) !== time(entry.version)) return remove(draft, entry, CHANGED, at);
+    // The venture has no postal address yet, or the lead's address isn't proven yet (docs/sales-channels.md 3d, 3e): it waits in the queue,
+    // looked at again every hour, with the reason shown; it isn't dropped (a person sets the address or vouches for the email meanwhile).
+    const notYet = footerBlocker(await settingsFor(ctx, ventureId), draft.channel, draft.purpose, lead) ?? (draft.channel === "email" ? unprovenReason(lead) : undefined);
+    if (notYet) { await waitThis(draft, entry, inWorkingWindow(new Date(at.getTime() + NOT_YET_WAIT_MS), cal), notYet); return "waiting"; }
     // The mailbox it goes from (pool.ts): the one named when it was queued, the lead's own mailbox, else the pool's best one now. A paused
     // or full mailbox, or one whose turn hasn't come, makes it wait: only this email when it keeps its mailbox, else the sender's emails.
     let pick: Awaited<ReturnType<typeof pickMailbox>>;

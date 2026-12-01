@@ -1,7 +1,7 @@
 "use client";
 import { useEffect, useMemo, useState } from "react";
 import clsx from "clsx";
-import type { ContactRoute, Lead } from "@venture-studio/contracts";
+import type { ContactRoute, ContactRouteView, Lead } from "@venture-studio/contracts";
 import { Check, Edit, LinkIcon, Mail, MessageCircle, Users, type Icon } from "@/components/ui/icons";
 import { Select } from "@/components/ui/select";
 import { WorkspaceLink } from "@/components/shell/workspace-link";
@@ -17,6 +17,7 @@ import { useSalesShell } from "@/components/sales/sales-context";
 import { hostOf, isDialable, isPlainEmail, Lock, mailHref, Phone, phoneOf, routeOf, safeUrl, telHref, emailOf } from "@/components/sales/sales-ui";
 import { Instagram } from "@/components/sales/draft-icons";
 import { instagramHref } from "@/components/sales/draft-shared";
+import { RouteProof } from "@/components/sales/route-proof";
 
 const sectionLabel = "text-[11px] font-semibold uppercase tracking-[.08em] text-neutral-400";
 const dangerButton = "inline-flex min-h-10 items-center justify-center rounded-xl bg-danger px-4 text-sm font-semibold text-white transition-[transform,opacity] duration-150 hover:opacity-90 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-danger active:scale-[0.97] disabled:opacity-50";
@@ -40,7 +41,7 @@ function EditButton({ label, onClick }: { label: string; onClick: () => void }) 
   return <button type="button" onClick={onClick} aria-label={label} className="-mr-1 inline-flex min-h-8 items-center gap-1.5 rounded-lg px-2.5 text-xs font-semibold text-primary-700 transition-[background-color,transform] duration-150 hover:bg-primary-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary-600 active:scale-[0.97]"><Edit size={13} />Edit</button>;
 }
 
-function RouteRow({ route, blocked }: { route: ContactRoute; blocked: boolean }) {
+function RouteRow({ route, blocked, leadId, canEdit, onSaved }: { route: ContactRouteView; blocked: boolean; leadId: string; canEdit: boolean; onSaved: () => void }) {
   const RouteIcon = ROUTE_ICON[route.kind];
   const href = blocked ? undefined : route.kind === "phone" ? telHref(route.value) : route.kind === "email" ? mailHref(route.value) : route.kind === "whatsapp" ? undefined : route.kind === "instagram" ? instagramHref(route.value) || undefined : safeUrl(route.value);
   const source = safeUrl(route.sourceUrl);
@@ -48,7 +49,7 @@ function RouteRow({ route, blocked }: { route: ContactRoute; blocked: boolean })
     <span aria-hidden="true" className="mt-0.5 grid h-7 w-7 shrink-0 place-items-center rounded-lg bg-neutral-100 text-neutral-500"><RouteIcon size={14} /></span>
     <span className="min-w-0 flex-1">
       {href ? <a href={href} {...(href.startsWith("http") ? { target: "_blank", rel: "noopener noreferrer" } : {})} className="inline-flex min-h-8 items-center font-semibold text-neutral-800 underline-offset-2 [overflow-wrap:anywhere] hover:text-primary-700 hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary-600">{route.value}</a> : <span className="font-semibold text-neutral-800 [overflow-wrap:anywhere]">{route.value}</span>}
-      <span className="mt-0.5 flex flex-wrap items-center gap-x-2 text-[11px] font-medium text-neutral-400"><span>{route.label || ROUTE_NAME[route.kind]}</span>{source && <a href={source} target="_blank" rel="noopener noreferrer" className="text-primary-700 hover:underline">from {hostOf(source)}</a>}{!route.publishedByCompany && <Badge tone="amber">Not published by the company</Badge>}</span>
+      <span className="mt-0.5 flex flex-wrap items-center gap-x-2 text-[11px] font-medium text-neutral-400"><span>{route.label || ROUTE_NAME[route.kind]}</span>{source && <a href={source} target="_blank" rel="noopener noreferrer" className="text-primary-700 hover:underline">from {hostOf(source)}</a>}{!route.publishedByCompany && <Badge tone="amber">Not published by the company</Badge>}{route.kind === "email" && !blocked && <RouteProof leadId={leadId} route={route} canConfirm={canEdit} onConfirmed={onSaved} />}{route.kind === "other" && /youtube/i.test(`${route.value} ${route.label ?? ""}`) && !blocked && canEdit && <WorkspaceLink href="/sales/live/save-contact" className="text-primary-700 hover:underline">Copy it from YouTube</WorkspaceLink>}</span>
     </span>
   </li>;
 }
@@ -182,13 +183,13 @@ function aboutView(lead: Lead) {
   </dl>;
 }
 
-function contactView(lead: Lead) {
+function contactView(lead: Lead, canEdit: boolean, onSaved: () => void) {
   const blocked = lead.doNotContact;
   if (!lead.contactName && !lead.contactRoutes.length) return <p className="text-sm text-neutral-500">No contact person or route yet. Claude finds routes while researching.</p>;
   return <div className="grid gap-3">
     {blocked && <p className="flex items-start gap-2 rounded-xl bg-danger-surface p-3 text-sm font-semibold leading-5 text-danger-text"><Lock size={16} className="mt-0.5 shrink-0" />On the do-not-contact list. Calling, email and WhatsApp are switched off.</p>}
     {lead.contactName && <p className="text-sm text-neutral-500">Contact person: <strong className="font-semibold text-neutral-800">{lead.contactName}</strong></p>}
-    {lead.contactRoutes.length > 0 && <ul className="grid grid-cols-1 gap-2.5">{lead.contactRoutes.map((route) => <RouteRow key={`${route.kind}-${route.value}`} route={route} blocked={blocked} />)}</ul>}
+    {lead.contactRoutes.length > 0 && <ul className="grid grid-cols-1 gap-2.5">{lead.contactRoutes.map((route) => <RouteRow key={`${route.kind}-${route.value}`} route={route} blocked={blocked} leadId={lead.id} canEdit={canEdit} onSaved={onSaved} />)}</ul>}
   </div>;
 }
 
@@ -276,7 +277,7 @@ export function LeadDetails({ lead, canEdit, canReassign, canDelete, members, pe
 }) {
   return <div className="grid grid-cols-1 gap-5">
     <FieldsGroup id="company" title="Company" lead={lead} specs={COMPANY} canEdit={canEdit} build={companyPatch} onSaved={onSaved} onDirty={onDirty} />
-    <FieldsGroup id="contact" title="Contact" lead={lead} specs={CONTACT} canEdit={canEdit} build={contactPatch} view={contactView} onSaved={onSaved} onDirty={onDirty} />
+    <FieldsGroup id="contact" title="Contact" lead={lead} specs={CONTACT} canEdit={canEdit} build={contactPatch} view={(current) => contactView(current, canEdit, onSaved)} onSaved={onSaved} onDirty={onDirty} />
     <DealGroup lead={lead} canEdit={canEdit} editing={editingDeal} onEdit={onEditDeal} />
     <OfferGroup lead={lead} canEdit={canEdit} onSaved={onSaved} onDirty={onDirty} />
     <Group title="Ownership"><LeadOwnership lead={lead} canEdit={canEdit} canReassign={canReassign} members={members} personName={personName} onSaved={onSaved} onDirty={onDirty} /></Group>

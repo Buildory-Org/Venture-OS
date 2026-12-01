@@ -18,6 +18,8 @@ export const FULL = [...PAT_READ_SCOPES, ...PAT_WRITE_SCOPES];
 export const STUDIO = "/mcp";
 export const SALES = "/mcp/sales";
 export const SHARED_TOOLS = ["find_person", "list_ventures"];
+/** The test ventures' postal address, under every first email and follow-up the app sends. */
+export const TEST_POSTAL_ADDRESS = "12 Test Lane, Raipur 492001, India";
 export const RETIRED_DEAL_TOOLS = ["list_deals", "add_deal", "update_deal"];
 
 export async function mcpCall(origin: string, token: string | undefined, method: string, params: unknown = {}, path = SALES) {
@@ -59,6 +61,8 @@ export async function setup(suffix: string, extra: Record<string, string> = {}) 
   await db.collection("memberships").insertMany(people.map(([handle, role, ventureIds, groupIds]) => ({ _id: `membership-${handle}`, workspaceId: "workspace-a", userId: `user-${handle}`, role, ventureIds: [...ventureIds], groupIds: [...groupIds], status: "active", createdAt: now, updatedAt: now })));
   for (const key of ["a", "b"]) {
     await db.collection("ventures").insertOne({ _id: `venture-${key}`, workspaceId: "workspace-a", name: key === "a" ? "Alpha" : "Beta", status: "active", goal30Day: "", createdAt: now });
+    // Every first email the app sends carries a postal address (docs/sales-channels.md section 3d): the test ventures have one.
+    await db.collection("sales_settings").insertOne({ _id: `venture-${key}` as never, workspaceId: "workspace-a", postalAddress: TEST_POSTAL_ADDRESS });
     await db.collection("groups").insertOne({ _id: `group-${key}`, workspaceId: "workspace-a", ventureId: `venture-${key}`, name: "Core", createdAt: now });
     await db.collection("channels").insertOne({ _id: `channel-${key}`, workspaceId: "workspace-a", ventureId: `venture-${key}`, groupId: `group-${key}`, name: "general", createdAt: now });
   }

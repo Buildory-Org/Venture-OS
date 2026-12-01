@@ -11,13 +11,14 @@ import { canSeeVenture, canWriteIn, isHeadOf, notFound } from "./access.js";
 import type { SalesCtx } from "./ctx.js";
 import { createLead, stopContactWork, suppressedBy } from "./leads.js";
 import { SUPPRESS_KEYS_VERSION, isSharedDomain, leadSuppressKeys, normalizeCompany, normalizeDomain, normalizeEmail, normalizePhone, sameCity, suppressionKey } from "./suppression.js";
+import { stampRoutes } from "./reach/address-check.js";
 
 /** A claim with no heartbeat for this long can be taken over by another worker. */
 export const STALE_CLAIM_MS = 15 * 60_000;
 
 /** Who worked a run: the office PC engine over the bridge, or the lead finder built into the API (sales/finder). */
-export type RunWorker = "engine" | "finder";
-const WORKER_NAME: Record<RunWorker, string> = { engine: "the office PC engine", finder: "the built-in lead finder" };
+export type RunWorker = "engine" | "finder" | "scan";
+const WORKER_NAME: Record<RunWorker, string> = { engine: "the office PC engine", finder: "the built-in lead finder", scan: "the ways-to-reach scan" };
 /** One line of evidence in a lead's note: the claim, the quote word for word, its page and (from the finder) the day it was read. */
 const evidenceLine = (item: { claim: string; quote: string; url: string; seenAt?: string | undefined }) => `- ${item.claim}: "${item.quote}" (${item.url}${item.seenAt ? `, seen ${item.seenAt.slice(0, 10)}` : ""})`;
 
@@ -76,7 +77,7 @@ export type EngineOutcome = { added: { id: string; companyName: string } } | { s
  */
 export async function ingestEngineLead(ctx: SalesCtx, run: AppDocument, pipelineId: string, raw: unknown, worker: RunWorker = "engine"): Promise<EngineOutcome> {
   const given = typeof raw === "object" && raw !== null && typeof (raw as { companyName?: unknown }).companyName === "string" ? (raw as { companyName: string }).companyName.trim().slice(0, 200) : "";
-  const parsed = (worker === "finder" ? finderLeadInputSchema : engineLeadInputSchema).safeParse(raw);
+  const parsed = (worker === "engine" ? engineLeadInputSchema : finderLeadInputSchema).safeParse(raw);
   if (!parsed.success) {
     const issue = parsed.error.issues[0];
     return { skipped: { companyName: given, reason: "invalid", detail: issue ? `${issue.path.join(".") || "lead"}: ${issue.message}`.slice(0, 300) : "invalid lead" } };
@@ -142,7 +143,7 @@ export type EnrichOutcome = { updated: { id: string; companyName: string; routes
  * list matches (also by what was just found) is flagged and left alone.
  */
 export async function enrichEngineLead(ctx: SalesCtx, run: AppDocument, raw: unknown, worker: RunWorker = "engine"): Promise<EnrichOutcome> {
-  const parsed = (worker === "finder" ? finderEnrichLeadInputSchema : engineEnrichLeadInputSchema).safeParse(raw);
+  const parsed = (worker === "engine" ? engineEnrichLeadInputSchema : finderEnrichLeadInputSchema).safeParse(raw);
   if (!parsed.success) {
     const issue = parsed.error.issues[0];
     return { skipped: { companyName: "", reason: "invalid", detail: issue ? `${issue.path.join(".") || "lead"}: ${issue.message}`.slice(0, 300) : "invalid lead" } };
@@ -161,7 +162,8 @@ export async function enrichEngineLead(ctx: SalesCtx, run: AppDocument, raw: unk
     const identity = routeIdentity(route);
     if (known.has(identity)) continue;
     known.add(identity);
-    merged.push(route);
+    // Copied from the page it names: the address check counts it as seen there (reach/address-check.ts).
+    merged.push(stampRoutes([route], null, ctx, new Date())[0]!);
   }
   const routesAdded = merged.length - existing.length;
   const fill: Record<string, string> = {};
@@ -175,7 +177,7 @@ export async function enrichEngineLead(ctx: SalesCtx, run: AppDocument, raw: unk
   await ctx.db.collection("opportunities").updateOne({ _id: lead._id, workspaceId: ctx.workspaceId, deletedAt: null }, { $set: { ...fill, ...(routesAdded ? { contactRoutes: merged } : {}), suppressKeys: keys, suppressKeysV: SUPPRESS_KEYS_VERSION, ...(flagged ? { doNotContact: true } : {}), updatedAt: now } });
   // What was found matches the do-not-contact list: its unsent drafts and its next-action reminder stop too.
   if (flagged) await stopContactWork(ctx, [String(lead._id)], now);
-  const lines = [`Enriched by ${WORKER_NAME[worker]} (run ${String(run._id)}).`, ...(routesAdded ? [`Added ${routesAdded} contact route${routesAdded > 1 ? "s" : ""}: ${merged.slice(existing.length).map((route) => `${route.kind} ${route.value}`).join(", ")}`] : []), ...(Object.keys(fill).length ? [`Filled in: ${Object.keys(fill).join(", ")}`] : []), ...(input.evidence ?? []).map(evidenceLine), ...(flagged ? ["It matches the do-not-contact list: marked do not contact."] : [])];
+  const lines = [worker === "scan" ? `Found by ${WORKER_NAME[worker]} on the lead's own pages.` : `Enriched by ${WORKER_NAME[worker]} (run ${String(run._id)}).`, ...(routesAdded ? [`Added ${routesAdded} contact route${routesAdded > 1 ? "s" : ""}: ${merged.slice(existing.length).map((route) => `${route.kind} ${route.value}`).join(", ")}`] : []), ...(Object.keys(fill).length ? [`Filled in: ${Object.keys(fill).join(", ")}`] : []), ...(input.evidence ?? []).map(evidenceLine), ...(flagged ? ["It matches the do-not-contact list: marked do not contact."] : [])];
   await ctx.db.collection("sales_activities").insertOne({ _id: randomUUID(), workspaceId: ctx.workspaceId, ventureId: lead.ventureId, leadId: lead._id, actorId: ctx.actor.id, via: "import", kind: "note", body: lines.join("\n").slice(0, 10_000), at: now, createdAt: now });
   return { updated: { id: input.leadId, companyName, routesAdded, fieldsFilled: Object.keys(fill), evidenceAdded } };
 }

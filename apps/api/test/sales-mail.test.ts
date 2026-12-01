@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { coldEmailFooter } from "@venture-studio/contracts";
 import { randomUUID } from "node:crypto";
 import { Readable } from "node:stream";
 import test from "node:test";
@@ -7,7 +8,7 @@ import MailComposer from "nodemailer/lib/mail-composer";
 import { ourMessageIds } from "../src/sales/channels/email/sync.js";
 import { cleanHtml, closeAllMailboxes, useMailboxForTests, useMailSenderForTests, type MailboxClient, type MailboxConnect, type MailboxFetched, type MailboxStructure } from "../src/sales/channels/email/mailbox.js";
 import { useProviderForTests, type SendRequest } from "../src/sales/channels/provider.js";
-import { withSalesApp } from "./mcp-sales-harness.js";
+import { TEST_POSTAL_ADDRESS, withSalesApp } from "./mcp-sales-harness.js";
 
 // Mail (docs/sales-channels.md section 3a; routes/sales-mail.ts, sales/channels/email/mailbox.ts): a person's own mailbox as a webmail,
 // against a stand-in IMAP server kept in memory and a stand-in mail sender. No real mail server is ever contacted.
@@ -307,7 +308,11 @@ test("Mail sends new mail, replies and forwards from the owner's mailbox, once p
       const forward = await ok(201, "POST", `/sales/mail/${account.id}/send`, "member", { mode: "forward", source: { folder: "INBOX", uid: quoted.uid }, to: ["sales@vermatiles.example"], subject: "Fwd: Quote", body: "FYI", requestId: "req-mail-0004" });
       assert.deepEqual(forward.notedOn, [{ leadId: verma.id, companyName: "Verma Tiles" }]);
       const forwarded = await parse(2);
-      assert.match(forwarded.text ?? "", /^FYI\n\n---------- Forwarded message ---------\nFrom: ravi@other\.example\n/);
+      // Outreach to a lead carries the venture's opt-out line and postal address under the text, above the forwarded message, and a
+      // List-Unsubscribe header to this mailbox.
+      assert.equal(forwarded.text?.split("\n---------- Forwarded message ---------\n")[0], `FYI\n\n${coldEmailFooter({ postalAddress: TEST_POSTAL_ADDRESS })}\n`);
+      assert.match(forwarded.text ?? "", /\n---------- Forwarded message ---------\nFrom: ravi@other\.example\n/);
+      assert.deepEqual((forwarded.headers.get("list") as { unsubscribe?: unknown } | undefined)?.unsubscribe, { mail: "member@acme.example?subject=unsubscribe" });
       assert.deepEqual(forwarded.attachments.map((file) => file.filename), ["quote.pdf"]);
       assert.equal((await ok(200, "GET", `/sales/leads/${verma.id}`, "member")).lead.stage, "contacted");
 

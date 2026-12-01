@@ -156,7 +156,8 @@ try {
     const tabs = page.getByRole("tablist", { name: /Versions for/ });
     check("versions show as tabs (Email, WhatsApp)", await tabs.getByRole("tab").count() === 2);
     check("one first message note shows", await visible(page.getByText(/sending one version closes the others/)).isVisible().catch(() => false));
-    check("email with a mailbox: Send from <address>", await visible(page.getByRole("button", { name: /^Send from .+@/ })).isVisible().catch(() => false));
+    // One mailbox: "Send from <address>"; several (the outreach pool rotates them): "Send from the best mailbox".
+    check("email with a mailbox: Send from <address>", await visible(page.getByRole("button", { name: /^Send from (?:.+@|the best mailbox)/ })).isVisible().catch(() => false));
     check("says how it is recorded (mailbox)", await visible(page.getByText(/Goes from your mailbox/)).isVisible().catch(() => false));
     check("Claude's review is one strip", await visible(page.getByText("Passed the check")).isVisible().catch(() => false));
     check("list has one row for the lead", await page.locator(`[data-lead-row="${both.id}"]`).count() === 1);

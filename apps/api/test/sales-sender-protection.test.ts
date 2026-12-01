@@ -299,8 +299,8 @@ test("bounces: the address is never mailed again (queue or hand), the sender is 
       const hand = await expect(409, "POST", `/sales/drafts/${again.id}/send`, "member", { requestId: "guard-bounced-hand-1" });
       assert.match(hand.body.error.message, /bounced on .* so the app won't email it again/);
       const before = email.sends.length;
-      // Another address on the lead: it goes.
-      await db.collection("opportunities").updateOne({ _id: shared.id }, { $set: { contactRoutes: [{ kind: "email", value: "owner@guardlead-new.example" }] } });
+      // Another address on the lead, put there by a person (so the address check counts it as theirs): it goes.
+      await db.collection("opportunities").updateOne({ _id: shared.id }, { $set: { contactRoutes: [{ kind: "email", value: "owner@guardlead-new.example", check: { state: "person", at: new Date() } }] } });
       assert.equal((await enqueueDraft(member, config, await stored(again.id), await leadOf(shared.id), { now: clock, gapMs: () => 4 * MIN })).queued, true);
       assert.equal(await q.runOnce(), 1);
       assert.equal(email.sends.length, before + 1);

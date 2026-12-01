@@ -273,6 +273,132 @@ Replies and the Mail page never carry it. The draft reader shows "Opened N× · 
 It is off by default for good reasons, said where it is switched on: the HTML part and the picture count against a new domain, and some
 mail apps load every picture by themselves (Apple Mail's privacy protection, company filters), so an open is a rough sign, never proof.
 
+## 3d. The opt-out line and postal address (every first email and follow-up)
+
+Files: `packages/contracts/src/sales.ts` (`postalAddress`, `optOutLine`, `coldEmailFooter`, `leadMarket`, `addressNeeded`, `addressMissing`,
+`directMessageFooter`), `apps/api/src/sales/channels/dispatch.ts`
+(`footerBlocker`, `prepareSend`), `email/provider.ts` (`withFooter`, `buildMessage`), `email/mailbox.ts` (`composeMail`), `routes/sales-mail.ts`,
+`email/sync.ts` (`optOutReply`).
+
+US law (CAN-SPAM) and Canadian law (CASL) ask every sales email for a real postal address and a way to opt out, and neither spares
+business-to-business mail. The address can be a street address, a post office box or a private mailbox at a mail agency (a virtual
+mailbox), in any country. A venture's Sales settings hold `postalAddress` (up to 300 characters, written on one line) and `optOutLine`
+(empty means the default: `Not for you? Reply "no" and I won't email you again.`). Every cold email the app sends, from Review, the send
+queue or the autopilot, carries the opt-out line under the signature, and the address too when the venture has one, in its text and HTML parts, plus a
+`List-Unsubscribe: <mailto:<sending mailbox>?subject=unsubscribe>` header. Cold means a first message or follow-up, or any other email
+(a proposal, a one-off) to a lead who hasn't answered yet (identified, researched, approved for contact, contacted). A new message or forward
+from the Mail page to such a lead carries the same, above any quoted or forwarded message; mail to a lead in conversation or a client never
+does. A footer the person already pasted, anywhere in the text, isn't written twice.
+
+Which leads need the address goes by the lead's country (`leadMarket`: its `country` read as free text, so "United States (US)", "USA -
+Texas" or "États-Unis" are the US, anything naming Canada or "North America" is Canada, and "Unknown", "N/A" or "-" is no country; with
+none written down, a plainly Canadian region, province code or city counts as Canada, and otherwise the venture's own `leadsCountry`
+setting decides, "Leads with no country written down are in", e.g. India for a venture that sells at home: `ventureLeadMarket`): **an email to a lead in the US or Canada, or whose country isn't written down, needs it; leads anywhere else get the opt-out line
+alone** (`addressNeeded(lead, "email")`). An Instagram or LinkedIn message needs it only for a lead in Canada, whose law covers those
+messages too (the US law covers email only): `addressNeeded(lead, "message")`.
+
+With no postal address set, the app sends no cold email to a lead that needs one (Review says so with a link to Sales settings; the send and
+Mail refuse it in plain words; the queue refuses new entries, and an email already queued waits there, looked at again every hour with the
+reason shown, instead of being dropped; the autopilot queues none, and writes such a lead an Instagram or LinkedIn message instead when it
+has one of those profiles: section 3f). A lead's country is a field on the lead: setting it (say to India) lets its email go. Replies are
+never held, and a draft a person sends from their own mail and marks sent is theirs to write. Saving the settings without the two fields
+(a page loaded before they existed) keeps what is stored.
+
+The inbox sync treats two kinds of mail from a lead as "stop", filed with reply type `opt_out` (the lead goes on the do-not-contact list,
+its follow-ups stop and it is disqualified, at once, without waiting for the reply sorter):
+
+- an email whose subject is `unsubscribe` (what a mail app's unsubscribe button sends to the List-Unsubscribe address, even when marked
+  automatic) with at most a short note and no question in it. When its sender isn't exactly one lead's address (two leads share it), the
+  address still goes on the do-not-contact list;
+- a reply whose whole text, after the quoted thread, is a "no", "stop", "unsubscribe", "not interested" or "remove me" (with at most a
+  sign-off and the phone's "Sent from my …" line), but only as the lead's first answer to our cold email (it hasn't answered before and is
+  still in a cold stage). A "no" later in a conversation is a reply a person reads.
+
+Anything longer is a real reply that a person or the reply sorter reads. The List-Unsubscribe address is the sending mailbox: a mailbox that
+sends cold email should read its inbox (section 3), or its replies and unsubscribes aren't seen.
+
+## 3e. Reaching every lead: the scan, the address check and Copy from YouTube
+
+Files: `apps/api/src/sales/reach/scan.ts`, `reach/address-check.ts`, `reach/worker.ts`, `finder/extract.ts` (`socialProfile`,
+`contactRoutes`), `routes/sales-leads.ts` (`POST /leads/:id/routes/confirm`, `GET /reach/youtube`), web `screens/sales/save-contact.tsx`,
+`components/sales/route-proof.tsx`.
+
+The reach worker runs in the API process next to the lead finder (`SALES_FINDER=on`, never under tests), every two minutes, with the
+finder's reader: robots.txt respected, public addresses only, one page per host every few seconds, never signed in. Each round it:
+
+- **Scans** up to three open leads that were never scanned (newest first; won, lost and disqualified leads never are). It reads only the
+  lead's own YouTube channel: the one its website names, or else the one its signal names when the video it was found from belongs to that
+  channel (the video page's owner). It reads the video's description only when the video is the lead's own (a lead found as a guest on
+  someone else's show never gets the host's email), and the channel's About page (description and links). YouTube's robots.txt allows both,
+  and nothing behind a sign-in is read. Then it reads the lead's own website, or the first site the channel links to that isn't a platform
+  (calendly, linktree, apple.co …). It keeps every email, phone, WhatsApp number,
+  contact form and Instagram or LinkedIn profile the lead publishes, each with its page, merged like an enrich run (`enrichEngineLead`,
+  worker "scan"): new routes added, nothing a person typed overwritten, the website filled only when empty, a note on the lead listing what
+  was added. The lead is stamped `reachScan {at, read, wanted, added, tries}`; a scan that could read nothing it wanted (a consent wall, a
+refusal, the network) is tried again a day later, three times in all. An enrich run gives a scanned lead a fresh look.
+- **Checks** up to five open leads' unchecked email addresses, the most recently active leads first. An address that already worked needs no
+  page: the lead wrote to us from it, or an email we sent it two days ago or more never bounced ("worked"). Otherwise it reads the address's
+  `sourceUrl`, then the lead's website (home and up to four pages), and looks for the exact address (entities, `%40`, JSON escapes like
+  `\u0040` and `\n`, "[at]"/"(dot)" spellings and Cloudflare's hidden addresses undone; a longer address around it doesn't count). A
+  redirect to another host (a consent or sign-in wall) counts as unreadable, never "not found"; so does an address whose own page couldn't
+  be read; and when time runs out before every page was read, nothing but a find is recorded.
+
+Every email route carries `check {state, at, url?, tries?}`, set only by the API (a check sent with a route is dropped): `seen` (found on
+`url`), `person` (typed in the app, saved from YouTube, or confirmed with "It's theirs"), `worked` (see above), `not_found` (the page was
+read and the address isn't on it: likely a guess; looked at once more two weeks later), `unreadable` (tried again three days later, three
+times at most). An address the finder or the engine copied from the page it names is `seen` from the start; one Claude adds, or one from an
+imported file, waits for the checker. Saving a lead again keeps each address's check, matched on the exact address (`john+x@` is not
+`john@`). A later check never overwrites a person's word.
+
+**The send queue (and so the autopilot) only mails a proven address** (`seen`, `person` or `worked`); otherwise enqueue refuses with the
+reason ("The app couldn't find … on …", "hasn't checked … yet"), an email already queued waits (looked at again every hour), and the
+autopilot passes the lead over until it is proven. A person pressing Send in Review decides for themselves; the badge next to the address says
+what the check found, with an "It's theirs" button for the lead's editor (`POST /v1/sales/leads/:id/routes/confirm {value}`, never Claude,
+audited). Claude's `get_lead` shows each email's check in words.
+
+**Copy from YouTube** (`/sales/live/save-contact`): the business email YouTube shows only after "View email address" is never fetched by the
+app (a sign-in, a bot check and a daily limit per account protect it). The page lists the open leads with a channel and no email
+(`GET /v1/sales/reach/youtube`) with a link to each About page, and offers a "Save to Venture OS" bookmark. On the About page, after "View
+email address", the bookmark opens this page with the page's address and the email addresses it shows in the part after "#" (never sent to a
+server); the person picks the lead and saves, which adds the email as theirs (`person`, with the About page as its source) and drops the
+"Business email on YouTube About" placeholder route. The bookmark carries a random key kept in that browser: only a link with it fills in
+the lead and email; any other link (one someone sent) fills in nothing and says to check the address first.
+
+## 3f. Send by hand: Instagram and LinkedIn messages
+
+Files: `apps/api/src/sales/autopilot/write.ts` (`pickChannel`, `hasRouteFor`, `checkMessage`, the message prompts), `autopilot/runner.ts`
+(steps 3 to 5), `sales/queries.ts` (`listHandSends`), `routes/sales-drafts.ts` (`GET /hand-sends`), `mcp/tools-sales.ts` (`get_lead`'s
+`addressRule`), web `screens/sales/hand-send.tsx`, `components/sales/draft-reader.tsx`, `overview-queue.tsx`.
+
+Instagram and LinkedIn don't let an app start a conversation, so these first messages go out by hand from the person's phone; the app
+writes, reviews and counts them.
+
+- **Writing.** The autopilot writes a first message on the first channel that can reach the lead (`pickChannel`): email when the venture
+  uses it, the lead has an address and the email may go (not waiting for the postal address, section 3d); else an Instagram message; else a
+  LinkedIn one. A channel counts when the venture uses it (Sales settings), the lead has the profile (an Instagram @handle or profile, a
+  LinkedIn profile of a person, `linkedin.com/in/…`: a company page can't be messaged) and, for a lead in Canada, the venture has its postal
+  address. A follow-up goes where the first message went, except **email first, then Instagram**: with the venture's
+  `followUpOnInstagram` switch on (Sales settings, under the channels; it needs Instagram switched on), a lead whose first email got no
+  answer and that has an Instagram profile gets its one follow-up as an Instagram message (it may say in a few words that we emailed, never
+  repeats the email); a lead without one gets the email follow-up as before. It is still the one follow-up: marking it sent ends the
+  sequence. Replies stay email only. An Instagram message is 2 to 4 short sentences (900
+  characters at most), a LinkedIn first message a connection note (200 at most: a free account's limit; room is kept for the lines added
+  for a lead in Canada); neither has a subject, a link, an email address, an @handle or a price, and both go through the same separate
+  review. The autopilot's query only takes leads a channel the venture uses can reach (the same rules, as a query); a lead it still can't
+  write to (say a region that reads as Canada) steps aside for a day, or until the lead changes, without using a try. In a Claude chat, `get_lead`
+  says the same in `addressRule` ("Email to … waits for the venture's postal address … write the first message as an Instagram message
+  instead").
+- **Send by hand** (`/sales/live/messages`, in the sidebar under Work; Today's "Send to … on Instagram" opens it): `GET
+  /v1/sales/hand-sends?ventureId=` lists the Instagram and LinkedIn first messages and follow-ups that passed review and need no approval
+  (the "ready to send" rule), on leads the person may send for, follow-ups first, at most 50, with today's count per channel against the
+  venture's daily cap and the venture's postal address. Each card has **Copy and open** (copies the text and opens the lead's profile, which
+  opens the app on a phone) and **Sent** ("Did it go?", then `POST /drafts/:id/sent` with `sentVia: "manual"`: the lead moves to
+  Contacted, the follow-up clock starts, the daily cap counts it). A message to a lead in Canada carries the opt-out line for messages and
+  the postal address under it when copied, or when sent through the venture's Instagram account (`directMessageFooter`), and waits while
+  the venture has none: listed as waiting with no copy button, left out of Today's ready list, and refused if marked sent
+  (`sendBlocker`, `MESSAGE_WAITS_FOR_ADDRESS`); Review says the same. Today can link to a teammate's message, which isn't on this person's
+  list: the page says so and links to Review.
+
 ## 4. WhatsApp (Meta WhatsApp Business Cloud API)
 
 Files: `apps/api/src/sales/channels/meta/*`. Graph base `https://graph.facebook.com/<META_GRAPH_VERSION>`; every call sends the access token

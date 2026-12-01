@@ -5,12 +5,14 @@ import { activityInputSchema, activityReplyTypeInputSchema, deliveryWorkInputSch
 import { atomic, type Database } from "../db.js";
 import { AppError } from "../errors.js";
 import { jsonValue } from "../json.js";
-import { canWriteIn, forbidClaude, forbidden, isHeadOf, notFound } from "../sales/access.js";
+import { canWriteIn, forbidClaude, forbidden, isHeadOf, notFound, ventureScope } from "../sales/access.js";
 import { auditSales, salesCtx, settingsFor } from "../sales/ctx.js";
 import { approvalNeed } from "../sales/drafts.js";
 import { sendTargetsFor, shownSendState } from "../sales/channels/dispatch.js";
 import { createDeliveryWork } from "../sales/delivery.js";
 import { applyActivity, applyReplyType, createLead, discardOpenDrafts, loadLead, markHandled, payloadHash, requireLeadEditor, stageNote, updateLead } from "../sales/leads.js";
+import { saveCheck } from "../sales/reach/address-check.js";
+import { youtubeChannelOf } from "../sales/reach/scan.js";
 import { leadJson, present } from "../sales/present.js";
 import { pipelineValue } from "../sales/revenue.js";
 import { notifyNeedsYou } from "../sales/notify.js";
@@ -76,6 +78,40 @@ export function salesLeadRoutes(database: Database): Router {
     const ctx = salesCtx(database, req);
     const lead = await loadLead(ctx, idSchema.parse(req.params.id));
     res.json(ok(leadJson(await updateLead(ctx, lead, updateOpportunitySchema.parse(req.body)))));
+  });
+
+  // "It's theirs": a person vouches for one of the lead's email addresses (reach/address-check.ts), so the send queue may mail it. Never Claude.
+  router.post("/leads/:id/routes/confirm", async (req, res) => {
+    const ctx = salesCtx(database, req);
+    forbidClaude(ctx.via, "Confirming an email address");
+    const lead = await loadLead(ctx, idSchema.parse(req.params.id));
+    requireLeadEditor(ctx, lead, "confirm this lead's address");
+    const { value } = z.object({ value: z.string().trim().min(3).max(320) }).parse(req.body ?? {});
+    const route = (Array.isArray(lead.contactRoutes) ? lead.contactRoutes as { kind?: unknown; value?: unknown }[] : []).find((item) => item.kind === "email" && typeof item.value === "string" && item.value.trim().toLowerCase() === value.toLowerCase());
+    if (!route) throw new AppError(404, "NOT_FOUND", "That email address isn't on this lead any more: reload it");
+    const now = new Date();
+    await saveCheck(db, String(lead._id), String(route.value), { state: "person", at: now });
+    await db.collection("opportunities").updateOne({ _id: lead._id }, { $set: { updatedAt: now } });
+    await auditSales(ctx, "sales.lead.address_confirmed", "lead", String(lead._id), String(lead.ventureId));
+    res.json(ok(leadJson((await db.collection("opportunities").findOne({ _id: lead._id }))!)));
+  });
+
+  // "Copy from YouTube": open leads with a YouTube channel and no email address yet, for a person to copy the business email YouTube shows
+  // only after "View email address" (the app never fetches it). The Save to Venture OS button matches the page they're on against this list.
+  router.get("/reach/youtube", async (req, res) => {
+    const ctx = salesCtx(database, req);
+    const { ventureId } = z.object({ ventureId: idSchema.optional() }).parse(req.query);
+    const scope = ventureScope(ctx.actor, ventureId);
+    if (!scope) throw notFound("Venture");
+    const youtube = /youtube\.com\/(@|channel\/|c\/|user\/)/i;
+    const rows = await db.collection("opportunities").find(
+      { workspaceId: ctx.workspaceId, ...scope, deletedAt: null, doNotContact: { $ne: true }, stage: { $nin: ["lost", "disqualified", "won", "cash_collected", "delivery", "retained_referred"] }, "contactRoutes.kind": { $ne: "email" }, $or: [{ website: youtube }, { source: youtube }, { observedSignal: youtube }] },
+      { projection: { companyName: 1, contactName: 1, ventureId: 1, ownerId: 1, website: 1, source: 1, observedSignal: 1, stage: 1 }, sort: { updatedAt: -1 }, limit: 200 },
+    ).toArray();
+    res.json(ok(rows.flatMap((lead) => {
+      const channel = youtubeChannelOf(lead);
+      return channel ? [{ leadId: String(lead._id), companyName: String(lead.companyName ?? ""), contactName: String(lead.contactName ?? ""), ventureId: String(lead.ventureId), ownerId: String(lead.ownerId ?? ""), stage: normalizeStage(lead.stage), channelUrl: channel, aboutUrl: `${channel}/about` }] : [];
+    })));
   });
 
   // Soft delete: the venture head or an admin, or the owner before first contact. The lead's unsent drafts are discarded.

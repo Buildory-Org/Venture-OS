@@ -13,6 +13,7 @@ import { backfillFileTexts } from "./file-text.js";
 import { fileStoreFor } from "./routes/files.js";
 import { attachRealtime, stopRealtime } from "./collaboration.js";
 import { createFinder, finderEnabled } from "./sales/finder/runner.js";
+import { createReachWorker } from "./sales/reach/worker.js";
 import { createMailSync, mailSyncEnabled } from "./sales/channels/email/sync.js";
 import { migrateSalesLeads } from "./sales/migration.js";
 import { autopilotEnabled, createAutopilot } from "./sales/autopilot/runner.js";
@@ -45,6 +46,10 @@ setTimeout(() => void migrateSalesLeads(database.db, { whenChanged: true }).then
 // without a company-search key keeps its runs queued. On shutdown a run in progress goes back to the queue.
 const finder = finderEnabled(config) ? createFinder({ database, env: config }) : undefined;
 if (finder) setTimeout(() => finder.start(), 5_000).unref();
+// Next to it, the reach worker scans new leads for the ways to reach them (their own pages, their YouTube channel) and checks each new
+// email address against the page it came from (read-only reads; it adds routes, never sends).
+const reachWorker = finderEnabled(config) ? createReachWorker({ database, env: config }) : undefined;
+if (reachWorker) setTimeout(() => reachWorker.start(), 20_000).unref();
 // Connected mailboxes are read every few minutes and replies from leads filed on them (SALES_MAIL_SYNC=on, never under tests); read-only.
 const mailSync = mailSyncEnabled(config) ? createMailSync({ database, env: config }) : undefined;
 if (mailSync) setTimeout(() => mailSync.start(), 5_000).unref();
@@ -54,6 +59,6 @@ const autopilot = autopilotEnabled(config) ? createAutopilot({ database, env: co
 if (autopilot) setTimeout(() => autopilot.start(), 5_000).unref();
 const sendQueue = sendQueueEnabled(config) ? createSendQueue({ database, env: config }) : undefined;
 if (sendQueue) setTimeout(() => sendQueue.start(), 5_000).unref();
-async function shutdown() { await Promise.all([finder?.stop(), mailSync?.stop(), autopilot?.stop(), sendQueue?.stop()]); stopRealtime(database); server.close(); await database.client.close(); }
+async function shutdown() { await Promise.all([finder?.stop(), reachWorker?.stop(), mailSync?.stop(), autopilot?.stop(), sendQueue?.stop()]); stopRealtime(database); server.close(); await database.client.close(); }
 process.on("SIGINT", shutdown);
 process.on("SIGTERM", shutdown);

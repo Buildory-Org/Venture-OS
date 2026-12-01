@@ -10,7 +10,9 @@ steps Claude does onto the server, so a person's part shrinks to one: read the c
 
 1. **Finds** up to N new companies each working day for one offer (the built-in finder, `docs/sales-dealflow.md` §10a).
 2. **Judges** each new lead against its offer's approved packet, quoting the company's own pages.
-3. **Writes** the first email for each recommended lead, and later the one follow-up.
+3. **Writes** the first message for each recommended lead (an email, or an Instagram or LinkedIn message a person sends by hand when
+   email can't reach the lead: `docs/sales-channels.md` §3f), and later the one follow-up on the same channel (or, with the venture's "Email first, then Instagram" switch on, an Instagram message
+   after a first email that got no answer).
 4. **Reviews** every draft waiting for review in a separate call (drafts written in a Claude chat too).
 5. **Sends** approved emails through the approver's mailbox, spaced, inside the daily caps (the send queue).
 6. **Sorts replies** and drafts an answer for a person to send.
@@ -42,8 +44,10 @@ connector, so it applies the same rules itself (share the functions where they c
    The autopilot never sets `personApproval`, never approves a play, an offer or a brain note, and never overrides a verdict.
 6. **The message rules.** Same as the connector: a draft only for a "recommend" lead that does not wait for a person; a first message
    only before first contact; one follow-up, only at "contacted", then stop; an email needs a subject; no links except one `wa.me` link
-   on the last line of an email; nothing for a do-not-contact lead; one open version per channel. It writes **email only** (no WhatsApp,
-   Instagram, LinkedIn or call opener).
+   on the last line of an email; nothing for a do-not-contact lead; one open version per channel. It writes **email**, or an **Instagram
+   or LinkedIn message** for a person to send by hand when email can't reach the lead (no address, or its email waits for the venture's
+   postal address: `docs/sales-channels.md` §3d and §3f): no subject, no link at all, short. Never WhatsApp or a call opener; replies by
+   email only.
 7. **People approve; the app only sends what was approved.** A draft enters the send queue when a person taps "Approve and send" (they
    are the sender), or, under the "automatic" mode, when it passed review and needs no person's approval (the play's first batch was
    approved by a head and the venture does not ask for a person on every message): then the sender is the person it works as.

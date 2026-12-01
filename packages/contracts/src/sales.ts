@@ -35,6 +35,17 @@ export const contactRouteSchema = z.object({ kind: z.enum(["email", "phone", "wh
   .refine((route) => (route.kind !== "phone" && route.kind !== "whatsapp") || /^[+()\d\s./-]{6,40}$/.test(route.value), { message: "must be a phone number", path: ["value"] })
   .refine((route) => route.kind !== "instagram" || /^@?[A-Za-z0-9._]{1,30}$/.test(route.value) || /^https:\/\/(www\.)?instagram\.com\/[A-Za-z0-9._]{1,30}\/?$/i.test(route.value), { message: "must be an Instagram @handle or instagram.com profile link", path: ["value"] });
 export type ContactRoute = z.infer<typeof contactRouteSchema>;
+/**
+ * Who vouches for an email address on a lead (docs/sales-channels.md section 3e): the app saw it on `url` ("seen"), a person typed or
+ * confirmed it ("person"), it already worked (they wrote from it, or an email to it never bounced: "worked"), the app read the page and it
+ * isn't there ("not_found"), or the page couldn't be read ("unreadable"). The API
+ * sets it; a check sent with a route is ignored. No check: not looked at yet.
+ */
+export const routeCheckSchema = z.object({ state: z.enum(["seen", "person", "worked", "not_found", "unreadable"]), at: isoDateSchema, url: z.string().max(2_000).optional(), tries: z.number().int().optional() });
+export type RouteCheck = z.infer<typeof routeCheckSchema>;
+/** A contact route as the API returns it: as stored (never refused for a rule added later), with its check. */
+export const contactRouteViewSchema = z.object({ kind: z.enum(["email", "phone", "whatsapp", "linkedin", "instagram", "website_form", "other"]).catch("other"), value: z.string(), label: z.string().optional(), sourceUrl: z.string().optional(), publishedByCompany: z.boolean().default(true), check: routeCheckSchema.optional().catch(undefined) });
+export type ContactRouteView = z.infer<typeof contactRouteViewSchema>;
 
 /** Zod keeps .default() inside .partial(), so an update parsed with defaults would silently reset every omitted field. Updates strip them. */
 function withoutDefaults<T extends z.ZodRawShape>(shape: T) {
@@ -69,6 +80,7 @@ export const whatsappOptInSchema = z.object({ at: isoDateSchema, by: idSchema, h
 export const whatsappOptInInputSchema = z.object({ how: z.enum(["they_messaged", "yes_on_call", "yes_by_email", "form"]), activityId: idSchema.optional() });
 export const opportunitySchema = opportunityInputSchema.extend({
   id: idSchema, workspaceId: idSchema, ventureId: idSchema, createdAt: isoDateSchema, updatedAt: isoDateSchema,
+  contactRoutes: z.array(contactRouteViewSchema).default([]),
   verdict: verdictSummarySchema.optional(), needsYou: z.boolean().default(false), whatsappOptIn: whatsappOptInSchema.optional(), doNotContact: z.boolean().default(false),
   lastTouchAt: isoDateSchema.optional(), followUpDueAt: isoDateSchema.optional(), wonAt: isoDateSchema.optional(), deliveryTaskId: idSchema.optional(),
   /** The autopilot's tries on this lead (judging it, writing its first message or follow-up); a value it can't read never breaks a list. */
@@ -263,9 +275,25 @@ export const draftSchema = z.object({
 });
 export type Draft = z.infer<typeof draftSchema>;
 export const draftWithLeadSchema = draftSchema.extend({
-  lead: opportunitySchema.pick({ id: true, companyName: true, contactName: true, city: true, stage: true, ownerId: true, ventureId: true, offerId: true, contactRoutes: true, observedSignal: true, verdict: true, whatsappOptIn: true, doNotContact: true }),
+  lead: opportunitySchema.pick({ id: true, companyName: true, contactName: true, city: true, region: true, country: true, stage: true, ownerId: true, ventureId: true, offerId: true, contactRoutes: true, observedSignal: true, verdict: true, whatsappOptIn: true, doNotContact: true }),
   needsPersonApproval: z.boolean(), approvalReason: z.enum(["first_batch", "every_message"]).nullable(),
 });
+
+/** The channels whose messages a person sends by hand from their own phone (the app writes, reviews and counts them): Send by hand. */
+export const HAND_CHANNELS = ["instagram", "linkedin"] as const;
+/**
+ * Send by hand (GET /sales/hand-sends, docs/sales-channels.md section 3f): the Instagram and LinkedIn messages ready for the person to send
+ * today, and per venture how many they sent on each channel today against its daily cap, and its postal address (a message to a lead in
+ * Canada carries it, and waits while there is none).
+ */
+export const handSendsSchema = z.object({
+  items: z.array(draftWithLeadSchema),
+  ventures: z.array(z.object({
+    ventureId: idSchema, postalAddress: z.string(), leadsCountry: z.string().default(""),
+    channels: z.array(z.object({ channel: z.enum(HAND_CHANNELS), allowed: z.boolean(), used: z.number().int().nonnegative(), cap: z.number().int().nonnegative() })),
+  })),
+});
+export type HandSends = z.infer<typeof handSendsSchema>;
 
 // Plays: one campaign with a hypothesis, a sequence and a stop rule. The owner or a venture head approves it.
 export const playStepSchema = z.object({ day: z.number().int().min(0).max(60), channel: z.enum(["call", "email", "whatsapp", "linkedin", "instagram"]), action: z.string().trim().min(1).max(300) });
@@ -421,10 +449,109 @@ export const salesSettingsSchema = z.object({
    * an HTML part and a tiny picture, which spam filters count against a new domain, and some mail apps open every picture by themselves.
    */
   trackOpens: z.boolean().default(false),
+  /**
+   * The business's postal address, written under every first email and follow-up the app sends, below the opt-out line (docs/sales-channels.md
+   * section 3d): US (CAN-SPAM) and Canadian (CASL) law ask every sales email for a real postal address and a way to opt out. Until it is
+   * set, the app sends no first email or follow-up to a lead in the US or Canada, or whose country isn't known, and no Instagram or LinkedIn
+   * message to a lead in Canada (addressMissing); leads elsewhere get the opt-out line alone. Replies are not held.
+   */
+  postalAddress: z.string().trim().max(300).default(""),
+  /** The line that tells people how to stop the emails. A reply that only says "no" (or "unsubscribe") puts them on the do-not-contact list. */
+  optOutLine: z.string().trim().max(200).default(""),
+  /**
+   * Where this venture's leads are when a lead has no country written down ("India" for a venture that sells at home): the address rule
+   * (addressMissing) reads it for such a lead. Empty: a lead with no country counts as possibly US or Canada.
+   */
+  leadsCountry: z.string().trim().max(80).default(""),
+  /**
+   * Email first, then Instagram (docs/sales-channels.md section 3f): when a first email got no answer and the lead has an Instagram profile
+   * (and the venture uses Instagram), its one follow-up is an Instagram message a person sends by hand, not a second email.
+   */
+  followUpOnInstagram: z.boolean().default(false),
   /** The autopilot (docs/sales-autopilot.md): off until a head switches it on. Saved through PUT /sales/autopilot, never through PUT /sales/settings. */
   autopilot: autopilotSettingsSchema.prefault({}),
 });
 export type SalesSettings = z.infer<typeof salesSettingsSchema>;
+
+/** The opt-out line a venture uses until it writes its own. */
+export const DEFAULT_OPT_OUT_LINE = "Not for you? Reply \"no\" and I won't email you again.";
+/** The opt-out line under an Instagram or LinkedIn message to a lead in Canada (the only country here whose law covers those messages). */
+export const MESSAGE_OPT_OUT_LINE = "Not for you? Reply \"no\" and I won't message you again.";
+
+type AddressSettings = Partial<Pick<SalesSettings, "postalAddress" | "optOutLine" | "leadsCountry">>;
+/** The venture's postal address on one line ("12 Main St, Austin TX 78701"), or "" when it has none. */
+export function postalAddressLine(settings: AddressSettings): string {
+  return (settings.postalAddress ?? "").split(/\r?\n/).map((line) => line.trim().replace(/,+$/, "")).filter(Boolean).join(", ");
+}
+
+/**
+ * What goes under a first email or follow-up the app sends, below the signature: the opt-out line, then the postal address on one line when
+ * the venture has one. A lead whose country's law asks for the address (addressMissing) gets no such email until it is set.
+ */
+export function coldEmailFooter(settings: AddressSettings): string {
+  const address = postalAddressLine(settings);
+  const optOut = (settings.optOutLine ?? "").trim() || DEFAULT_OPT_OUT_LINE;
+  return address ? `${optOut}\n${address}` : optOut;
+}
+
+/**
+ * Where a lead is, as far as the law on sales messages goes (docs/sales-channels.md section 3d): the US, Canada, another country, or not
+ * written down. Read from the lead's country; a lead with no country whose region (or province code) or city is plainly Canadian counts as
+ * Canada. When in doubt it leans to the stricter answer: a country naming both, or "North America", is Canada.
+ */
+export type LeadMarket = "us" | "ca" | "other" | "unknown";
+/** Any lead record: its country, region and city are read (a stored document or a typed lead). */
+type LeadPlace = { country?: unknown; region?: unknown; city?: unknown } | Readonly<Record<string, unknown>>;
+/**
+ * A country written as free text (a connector, an import, a person): "United States (US)", "USA - Texas", "U.S.", "États-Unis" are the US;
+ * anything naming Canada (or "North America", which may be either) is Canada; a placeholder ("Unknown", "N/A", "-", "TBD") is no country.
+ */
+export const COUNTRY_PLACEHOLDER = /^\s*(?:unknown|not known|not sure|n\s?\/\s?a|na|none|null|nil|tbd|tba|other|global|worldwide|remote|-+|\?+|\.+)?\s*$/i;
+export const CANADA_TEXT = /\bcanad(?:a\b|á|ian\b)|\bnorth\s+america\b|^\s*(?:c\.?\s?a\.?|can\.?)\s*$/i;
+export const US_TEXT = /\b(?:u\.?\s?s\.?\s?a\.?|u\.?\s?s\.?)(?![a-z])|\bunited[\s-]*states\b|unitedstates|(?<!south\s)(?<!latin\s)(?<!central\s)\bamerica\b|[ée]tats[\s-]*unis|estados\s+unidos/i;
+/** A stored country the law treats as needing the address for email (US, Canada, or not written down): for a query; leadMarket decides exactly. */
+export const US_CANADA_OR_NO_COUNTRY = new RegExp(`${US_TEXT.source}|${CANADA_TEXT.source}|${COUNTRY_PLACEHOLDER.source}`, "i");
+/** A stored country naming the US or Canada (a placeholder or no country doesn't match): for a query. */
+export const US_OR_CANADA_TEXT = new RegExp(`${US_TEXT.source}|${CANADA_TEXT.source}`, "i");
+const CANADIAN_PLACE = /\b(canada|ontario|quebec|qu[eé]bec|british columbia|alberta|manitoba|saskatchewan|nova scotia|new brunswick|newfoundland|labrador|prince edward island|yukon|nunavut|northwest territories|toronto|vancouver|montr[eé]al|calgary|ottawa|edmonton|winnipeg|mississauga|brampton|hamilton|surrey|burnaby|richmond hill|markham|vaughan|oakville|laval|gatineau|kelowna|halifax|victoria bc|kitchener|waterloo ontario|london ontario|saskatoon|regina)\b/i;
+const CANADIAN_PROVINCE_CODE = /^\s*(?:on|qc|bc|ab|mb|sk|ns|nb|nl|pe|pei|yt|nt|nu)\.?\s*$/i;
+export function leadMarket(lead: LeadPlace): LeadMarket {
+  const { country, region, city } = lead as { country?: unknown; region?: unknown; city?: unknown };
+  const text = typeof country === "string" ? country : "";
+  if (!COUNTRY_PLACEHOLDER.test(text)) return CANADA_TEXT.test(text) ? "ca" : US_TEXT.test(text) ? "us" : "other";
+  const place = [region, city].filter((part): part is string => typeof part === "string").join(" ");
+  return CANADIAN_PLACE.test(place) || (typeof region === "string" && CANADIAN_PROVINCE_CODE.test(region)) ? "ca" : "unknown";
+}
+
+/**
+ * Whether a cold message to this lead must carry the venture's postal address: an email to a lead in the US or Canada, or whose country
+ * isn't written down (both countries' laws ask for it in every sales email); an Instagram or LinkedIn message to a lead in Canada (its
+ * law covers those messages too; the US law covers email only). Leads elsewhere get the opt-out line without an address.
+ */
+export function addressNeeded(lead: LeadPlace, kind: "email" | "message"): boolean {
+  return marketNeedsAddress(leadMarket(lead), kind);
+}
+const marketNeedsAddress = (market: LeadMarket, kind: "email" | "message") => (kind === "email" ? market !== "other" : market === "ca");
+/** Where a lead is, for the venture: its own country, else (none written down) the venture's `leadsCountry` when it has one. */
+export function ventureLeadMarket(settings: AddressSettings, lead: LeadPlace): LeadMarket {
+  const market = leadMarket(lead);
+  return market === "unknown" && (settings.leadsCountry ?? "").trim() ? leadMarket({ country: settings.leadsCountry }) : market;
+}
+/**
+ * A cold message to this lead waits for the venture's postal address: it needs one (addressNeeded, reading the venture's `leadsCountry`
+ * for a lead with no country) and the venture has none.
+ */
+export function addressMissing(settings: AddressSettings, lead: LeadPlace, kind: "email" | "message"): boolean {
+  return marketNeedsAddress(ventureLeadMarket(settings, lead), kind) && !postalAddressLine(settings);
+}
+/**
+ * What goes under an Instagram or LinkedIn message a person sends by hand to a lead in Canada: the opt-out line and the postal address.
+ * Undefined for every other lead, and while the venture has no address (then the message waits: addressMissing).
+ */
+export function directMessageFooter(settings: AddressSettings, lead: LeadPlace): string | undefined {
+  const address = postalAddressLine(settings);
+  return address && marketNeedsAddress(ventureLeadMarket(settings, lead), "message") ? `${MESSAGE_OPT_OUT_LINE}\n${address}` : undefined;
+}
 
 /**
  * A placeholder left in a message for a person to fill ("[REEL LINK]", "[Your Name]", "{{company}}"): nothing goes out while one is there

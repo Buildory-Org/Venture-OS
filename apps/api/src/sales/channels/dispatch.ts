@@ -18,7 +18,7 @@
 // A send that failed is retried, or marked sent by hand, with the version the person read.
 import { randomUUID } from "node:crypto";
 import type { ClientSession } from "mongodb";
-import type { ErrorCode } from "@venture-studio/contracts";
+import { addressMissing, coldEmailFooter, directMessageFooter, type ErrorCode, type SalesSettings } from "@venture-studio/contracts";
 import { atomic, type AppDb, type AppDocument } from "../../db.js";
 import { AppError } from "../../errors.js";
 import { actorFor } from "../../middleware.js";
@@ -35,6 +35,8 @@ import { MailboxLimitReached, addressBlocker, claimMailboxSlot, isCold, noteBadA
 import { openPixelUrl } from "./opens.js";
 import { ceilingOf, pickMailbox } from "./pool.js";
 import { providerFor, type SendOutcome, type SendRequest } from "./provider.js";
+import { unprovenReason } from "../reach/address-check.js";
+import { normalizeStage } from "../rules.js";
 
 /**
  * How long a provider gets for one message; past it the send is unclear (it may have gone out). With the 2-second grace below the whole
@@ -398,6 +400,30 @@ async function replay(ctx: SalesCtx, draft: AppDocument, entry: LogEntry): Promi
 
 // ---- Send ---------------------------------------------------------------------------------------------------------------------------
 
+export const NO_POSTAL_ADDRESS = "Add your business's postal address in Sales settings first: US and Canadian law ask every sales email for one, with a line on how to opt out (a lead whose country isn't written down counts as US or Canada; emails to leads in other countries go with the opt-out line alone)";
+
+/** Stages where a lead hasn't answered us yet. */
+const NOT_ANSWERED = new Set(["identified", "researched", "approved_for_contact", "contacted"]);
+/**
+ * Whether an email is cold (section 3d): a first message or follow-up, or any other email (a proposal, a one-off) to a lead who hasn't
+ * answered us yet. A reply never is.
+ */
+export function isColdEmail(channel: unknown, purpose: unknown, lead?: Record<string, unknown> | null): boolean {
+  if (channel !== "email") return false;
+  if (isCold(purpose)) return true;
+  return (purpose === "other" || purpose === "proposal") && lead !== undefined && lead !== null && NOT_ANSWERED.has(normalizeStage(lead.stage));
+}
+
+/**
+ * A cold email goes out from the app with the venture's opt-out line under it, and its postal address when it has one (section 3d). A lead in
+ * the US or Canada, or whose country isn't written down, gets none until the address is set (addressMissing). Replies, other channels and
+ * messages a person sends from their own mail are not held.
+ */
+export function footerBlocker(settings: Partial<Pick<SalesSettings, "postalAddress" | "optOutLine" | "leadsCountry">>, channel: unknown, purpose: unknown, lead: Record<string, unknown> | null | undefined): string | undefined {
+  if (!isColdEmail(channel, purpose, lead)) return undefined;
+  return addressMissing(settings, lead ?? {}, "email") ? NO_POSTAL_ADDRESS : undefined;
+}
+
 type Prepared = { request: SendRequest; subject?: string | undefined; to: string; inReplyTo?: SendRequest["inReplyTo"]; body: string; externalId?: string | undefined; threadKey?: string | undefined };
 
 /**
@@ -413,7 +439,7 @@ async function prepareSend(ctx: SalesCtx, env: ChannelEnv, claimed: AppDocument,
   const play = claimed.playId ? await db.collection("sales_plays").findOne({ _id: claimed.playId, workspaceId: ctx.workspaceId }) : null;
   const settings = await settingsFor({ ...ctx, settings: new Map() }, ventureId);
   // ...and only one version of a message goes out: another one being sent now (or sent meanwhile) stops this one.
-  const blocker = sendBlocker(claimed, lead, play, settings) ?? await versionBlocker(ctx, claimed) ?? await addressBlocker(ctx, claimed, lead);
+  const blocker = sendBlocker(claimed, lead, play, settings) ?? footerBlocker(settings, channel, claimed.purpose, lead) ?? (input.queueEntry && channel === "email" ? unprovenReason(lead) : undefined) ?? await versionBlocker(ctx, claimed) ?? await addressBlocker(ctx, claimed, lead);
   if (blocker) throw new AppError(409, "CONFLICT", blocker);
   const target = await recipientFor(ctx, account, lead, channel);
   const replied = claimed.inReplyTo ? await db.collection("sales_activities").findOne({ _id: String(claimed.inReplyTo), workspaceId: ctx.workspaceId }) : null;
@@ -427,9 +453,16 @@ async function prepareSend(ctx: SalesCtx, env: ChannelEnv, claimed: AppDocument,
   if (!kept.matchedCount) throw new AppError(409, "CONFLICT", CHANGED);
   // Open tracking, when the venture switched it on: first messages and follow-ups by email only (opens.ts).
   const trackUrl = channel === "email" && settings.trackOpens === true && isCold(claimed.purpose) ? openPixelUrl(env, String(claimed._id), attempt) : undefined;
+  // ...and the opt-out line, the postal address and the List-Unsubscribe header (to the sending mailbox), the same for all of them.
+  const footer = isColdEmail(channel, claimed.purpose, lead) ? coldEmailFooter(settings) : undefined;
+  const unsubscribe = footer ? String(account.settings?.address ?? "").trim() || undefined : undefined;
+  // An Instagram first message or follow-up to a lead in Canada carries the opt-out line and the postal address under it (section 3d).
+  const messageFooter = channel === "instagram" && isCold(claimed.purpose) ? directMessageFooter(settings, lead) : undefined;
+  const text = String(claimed.body ?? "");
   const request: SendRequest = {
-    account, secrets: openSecrets(env, account), to: target.to, ...(target.toName ? { toName: target.toName } : {}), ...(subject ? { subject } : {}), body: String(claimed.body ?? ""),
+    account, secrets: openSecrets(env, account), to: target.to, ...(target.toName ? { toName: target.toName } : {}), ...(subject ? { subject } : {}), body: messageFooter && !text.includes(messageFooter) ? `${text}\n\n${messageFooter}` : text,
     ...(input.template ? { template: input.template } : {}), ...(inReplyTo ? { inReplyTo } : {}), idempotencyKey, ...(trackUrl ? { trackUrl } : {}),
+    ...(footer ? { footer } : {}), ...(unsubscribe ? { unsubscribe } : {}),
   };
   return { request, subject, to: target.to, inReplyTo, body: bodyOf(claimed, subject, input.template), externalId, threadKey };
 }
@@ -460,7 +493,8 @@ export async function sendDraftThrough(ctx: SalesCtx, env: ChannelEnv, draft: Ap
   const play = draft.playId ? await db.collection("sales_plays").findOne({ _id: draft.playId, workspaceId: ctx.workspaceId }) : null;
   const settings = await settingsFor(ctx, ventureId);
   // ...and a first message or a follow-up never goes to an address that bounced or takes no mail (mailbox-guard.ts).
-  const blocker = sendBlocker(draft, lead, play, settings) ?? await versionBlocker(ctx, draft) ?? await addressBlocker(ctx, draft, lead);
+  // ...and the send queue only mails an address that is proven (a person's own "Send" is their call: Review tells them).
+  const blocker = sendBlocker(draft, lead, play, settings) ?? footerBlocker(settings, channel, draft.purpose, lead) ?? (input.queueEntry && channel === "email" ? unprovenReason(lead) : undefined) ?? await versionBlocker(ctx, draft) ?? await addressBlocker(ctx, draft, lead);
   if (blocker) throw new AppError(409, "CONFLICT", blocker);
   // An email goes from the mailbox the person named, else the outreach pool picks one (pool.ts): a lead stays on its first email's
   // mailbox, an answer goes from the mailbox the lead wrote to, a first message rotates; a replies-only mailbox never sends cold email.

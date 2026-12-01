@@ -54,7 +54,7 @@ export function checkReply(answer: ReplyAnswer, kind: unknown): { replyType: Sor
   if (!(SORTABLE_TYPES as readonly string[]).includes(answer.replyType)) throw new AppError(400, "BAD_REQUEST", "Not a reply type");
   if (!WARM_TYPES.has(answer.replyType) || kind !== "email" || !answer.body.trim()) return { replyType: answer.replyType };
   const message = checkMessage({ subject: answer.subject, body: answer.body }, "reply");
-  return "problem" in message ? { replyType: answer.replyType, problem: message.problem } : { replyType: answer.replyType, draft: message };
+  return "problem" in message ? { replyType: answer.replyType, problem: message.problem } : { replyType: answer.replyType, draft: { subject: message.subject ?? "", body: message.body } };
 }
 
 /**

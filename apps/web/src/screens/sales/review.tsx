@@ -60,8 +60,9 @@ export function ReviewScreen() {
   const outsideVenture = linked && ventureId && linked.ventureId !== ventureId ? linked.ventureId : "";
   const linkedPlays = useSalesLoad(`plays-linked|${outsideVenture}`, () => outsideVenture ? listPlays({ ventureId: outsideVenture }) : Promise.resolve([]));
   const playById = useMemo(() => new Map([...(plays.data ?? []), ...(linkedPlays.data ?? [])].map((play) => [play.id, play])), [plays.data, linkedPlays.data]);
-  // The venture's approval mode, only needed while the API does not say per draft whether a person must approve it.
-  const settingsById = useVentureSettings([...(drafts.data ?? []), ...(linked ? [linked] : [])].filter((draft) => draft.status === "ready" && draft.needsPersonApproval === undefined).map((draft) => draft.ventureId));
+  // The venture's settings: its approval mode, while the API does not say per draft whether a person must approve it, and for a ready first
+  // email or follow-up its postal address (none set, the app doesn't send it: Review says so).
+  const settingsById = useVentureSettings([...(drafts.data ?? []), ...(linked ? [linked] : [])].filter((draft) => draft.status === "ready" && (draft.needsPersonApproval === undefined || (["email", "instagram", "linkedin"].includes(draft.channel) && (draft.purpose === "first_touch" || draft.purpose === "follow_up")))).map((draft) => draft.ventureId));
   const approvalFor = useCallback((draft: ReviewDraft) => approvalOf(draft, draft.playId ? playById.get(draft.playId) : undefined, settingsById[draft.ventureId]), [playById, settingsById]);
   const playFor = useCallback((draft: ReviewDraft) => draft.playId ? playById.get(draft.playId) : undefined, [playById]);
   const settingsFor = useCallback((draft: ReviewDraft) => settingsById[draft.ventureId], [settingsById]);

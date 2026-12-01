@@ -1,4 +1,6 @@
 import assert from "node:assert/strict";
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
 import test from "node:test";
 import { simpleParser } from "mailparser";
 import { DEFAULT_OPT_OUT_LINE, MESSAGE_OPT_OUT_LINE, US_CANADA_OR_NO_COUNTRY, addressMissing, addressNeeded, coldEmailFooter, directMessageFooter, leadMarket, postalAddressLine } from "@venture-studio/contracts";
@@ -9,9 +11,9 @@ import { createMailSync, optOutReply, type MailClient, type MailConnect } from "
 import { useProviderForTests, type SendRequest } from "../src/sales/channels/provider.js";
 import { createSendQueue, enqueueDraft } from "../src/sales/channels/send-queue.js";
 import type { SalesCtx } from "../src/sales/ctx.js";
-import type { Reader } from "../src/sales/finder/fetch.js";
+import { createReader, nodeFetch, type Reader } from "../src/sales/finder/fetch.js";
 import { checkLead, dueFilter, pageHasAddress, pageText, saveCheck, stampRoutes, unprovenReason } from "../src/sales/reach/address-check.js";
-import { scanAndSave, scanDueFilter, youtubeAbout, youtubeChannelOf, youtubeVideoDescription, youtubeVideoOf } from "../src/sales/reach/scan.js";
+import { YOUTUBE_PAGE_BYTES, scanAndSave, scanDueFilter, youtubeAbout, youtubeChannelOf, youtubeVideoDescription, youtubeVideoOf } from "../src/sales/reach/scan.js";
 import { contactRoutes, socialProfile } from "../src/sales/finder/extract.js";
 import { parseHtml } from "../src/sales/finder/html.js";
 import { TEST_POSTAL_ADDRESS, withSalesApp } from "./mcp-sales-harness.js";
@@ -351,6 +353,31 @@ test("the checker reads each new address's page (then the lead's website), recor
 
 // ---- The ways-to-reach scan ---------------------------------------------------------------------------------------------------------
 
+test("the reader takes a page whose headers are larger than node's 16 KB default (YouTube sends about 18 KB)", async () => {
+  const server = createServer((_req, res) => { res.setHeader("x-padding", "p".repeat(20_000)); res.setHeader("content-type", "text/html"); res.end("<p>hello</p>"); });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  try {
+    const { port } = server.address() as AddressInfo;
+    const response = await nodeFetch(`http://127.0.0.1:${port}/`, { headers: {}, signal: AbortSignal.timeout(5_000), address: { address: "127.0.0.1", family: 4 } });
+    assert.equal(response.status, 200);
+    assert.equal(await response.text(), "<p>hello</p>");
+  } finally { server.close(); }
+});
+
+test("a read can keep more than the usual 1.5 MB of a page (a YouTube page's data sits past it); every other read is still cut there", async () => {
+  const big = `<html>${"x".repeat(2_400_000)}"aboutChannelViewModel"</html>`;
+  const reader = createReader({
+    origin: "https://os.example", hostGapMs: 0,
+    lookupImpl: async () => [{ address: "93.184.216.34", family: 4 }],
+    fetchImpl: async (url) => url.endsWith("/robots.txt") ? new Response("", { status: 404 }) : new Response(big, { headers: { "content-type": "text/html" } }),
+  });
+  const usual = await reader.read("https://www.youtube.com/@someone/about", AbortSignal.timeout(5_000));
+  const more = await reader.read("https://www.youtube.com/@someone/about", AbortSignal.timeout(5_000), { maxBytes: YOUTUBE_PAGE_BYTES });
+  assert.ok("page" in usual && "page" in more);
+  assert.deepEqual([usual.page.truncated, usual.page.html.length, usual.page.html.includes("aboutChannelViewModel")], [true, 1_500_000, false]);
+  assert.deepEqual([more.page.truncated, more.page.html.length, more.page.html.includes("aboutChannelViewModel")], [false, big.length, true]);
+});
+
 test("profile links: an Instagram or LinkedIn account a page links to, never a post, a share button or a search", () => {
   assert.deepEqual(socialProfile("https://instagram.com/jimmyburgess_"), { kind: "instagram", value: "https://www.instagram.com/jimmyburgess_/" });
   assert.deepEqual(socialProfile("https://www.instagram.com/acme.tiles/?hl=en"), { kind: "instagram", value: "https://www.instagram.com/acme.tiles/" });
@@ -410,7 +437,7 @@ test("the scan reads a creator's About page, video and own site, keeps every way
       ["email", "hello@coachco.example", "https://coachco.example/", "seen"],
     ]);
     assert.equal(jo.website, "https://www.youtube.com/@coach_jo", "a website already there is never overwritten");
-    assert.deepEqual(jo.reachScan, { at: now, read: 3, wanted: 3, added: 3, tries: 1 });
+    assert.deepEqual(jo.reachScan, { at: now, read: 3, wanted: 3, added: 3, tries: 1, v: 2 });
     const note = (await db.collection("sales_activities").findOne({ leadId: "lead-jo", kind: "note" }))!;
     assert.match(String(note.body), /^Found by the ways-to-reach scan on the lead's own pages\.\nAdded 3 contact routes: instagram https:\/\/www\.instagram\.com\/coach_jo\/, linkedin https:\/\/www\.linkedin\.com\/in\/jo-coach\/, email hello@coachco\.example/);
     const quiet = (await db.collection("opportunities").findOne({ _id: "lead-quiet" }))!;
@@ -432,13 +459,25 @@ test("the scan reads a creator's About page, video and own site, keeps every way
     assert.deepEqual(await routesOf("lead-owl"), ["email vince@owlshow.example", "instagram https://www.instagram.com/owlshow/"]);
     // Nothing could be read (its About page refused): tried again a day later, three times at most.
     const walled = (await db.collection("opportunities").findOne({ _id: "lead-walled" }))!;
-    assert.deepEqual(walled.reachScan, { at: now, read: 0, wanted: 1, added: 0, tries: 1 });
+    assert.deepEqual(walled.reachScan, { at: now, read: 0, wanted: 1, added: 0, tries: 1, v: 2 });
     const scanDue = async (at: Date) => (await db.collection("opportunities").find(scanDueFilter(at), { projection: { _id: 1 } }).toArray()).map((row) => String(row._id)).filter((id) => id.startsWith("lead-"));
     assert.deepEqual(await scanDue(new Date(now.getTime() + 25 * 3_600_000)), ["lead-walled"]);
     // Scanned leads aren't due again; the closed one never was.
     assert.deepEqual((await db.collection("opportunities").find(scanDueFilter(), { projection: { _id: 1 } }).toArray()).map((row) => String(row._id)).filter((id) => id.startsWith("lead-")), []);
     // Jo and the owl show have an email now: off the waiting list (the guest and the walled channel are still on it).
     assert.deepEqual(await waiting(), ["lead-guest", "lead-quiet", "lead-walled"]);
+    // Scans from before version 2 never read YouTube: a lead with a YouTube link is scanned once more, from its first try (its old three
+    // tries spent); one without a YouTube link isn't, unless its own retry is due.
+    const before = new Date(now.getTime() - 3_600_000);
+    await lead("lead-old-yt", { source: "https://www.youtube.com/watch?v=EEEEEEEEEEE", observedSignal: "Channel: https://www.youtube.com/@oldchannel.", reachScan: { at: before, read: 0, wanted: 1, added: 0, tries: 3 } });
+    await lead("lead-old-site", { website: "https://oldsite.example", reachScan: { at: before, read: 2, wanted: 1, added: 0, tries: 1 } });
+    assert.deepEqual(await scanDue(now), ["lead-old-yt"]);
+    const third = standInReader({ "https://www.youtube.com/watch?v=EEEEEEEEEEE": `{"ownerProfileUrl":"http://www.youtube.com/@oldchannel","shortDescription":"Follow https://www.instagram.com/oldchannel_ig/ for clips."}` });
+    await scanAndSave(database, third.reader, (await db.collection("opportunities").findOne({ _id: "lead-old-yt" }))!, now, new AbortController().signal);
+    const oldYt = (await db.collection("opportunities").findOne({ _id: "lead-old-yt" }))!;
+    assert.deepEqual(await routesOf("lead-old-yt"), ["instagram https://www.instagram.com/oldchannel_ig/"]);
+    assert.deepEqual([oldYt.reachScan.tries, oldYt.reachScan.v], [1, 2]);
+    assert.deepEqual(await scanDue(now), [], "scanned by this version: not due again");
   }, "reach_scan");
 });
 

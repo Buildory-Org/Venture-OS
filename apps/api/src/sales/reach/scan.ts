@@ -19,6 +19,8 @@ import { extractEmails } from "../suppression.js";
 /** Stages whose leads are still worth reaching: closed ones are never scanned. */
 const CLOSED = ["lost", "disqualified", "won", "cash_collected", "delivery", "retained_referred"];
 export const SCAN_BATCH = 3;
+/** A YouTube page is 1.5 to 2.6 MB, and its About data or video description can sit anywhere in it: the scan keeps up to 4 MB of one. */
+export const YOUTUBE_PAGE_BYTES = 4_000_000;
 export const SCAN_BUDGET_MS = 120_000;
 
 /** Sites a channel links to that are platforms, not the creator's own website. */
@@ -107,7 +109,7 @@ export async function scanLead(reader: Reader, lead: AppDocument, signal: AbortS
   let linkedSite: string | undefined;
   const page = async (url: string) => {
     if (signal.aborted) return undefined;
-    const result = await reader.read(url, signal);
+    const result = await reader.read(url, signal, isYoutube(url) ? { maxBytes: YOUTUBE_PAGE_BYTES } : {});
     if ("failed" in result || hostOf(result.page.finalUrl) !== hostOf(url)) return undefined; // a consent or sign-in wall elsewhere is not the page
     read++;
     return result.page;
@@ -166,10 +168,22 @@ function homesOf(website: string): string[] {
 /** A scan that couldn't read anything (a wall, a refusal, the network) is tried again after a day, three times in all. */
 export const SCAN_RETRY_MS = 24 * 3_600_000;
 export const SCAN_TRIES = 3;
-/** Open leads not scanned yet, or whose earlier scans read nothing and may try again. */
+/**
+ * The scan's version, kept on each lead (`reachScan.v`). Version 2 reads YouTube at all: before it the reader refused every YouTube page
+ * (their headers were over node's limit), so a lead with a YouTube link scanned by an older version is scanned once more.
+ */
+export const SCAN_VERSION = 2;
+const YOUTUBE_LINK = /youtube\.com\/|youtu\.be\//i;
+/** A lead scanned by an older version that the new one should scan again from its first try. */
+const rescanned = (lead: AppDocument) => lead.reachScan?.v !== SCAN_VERSION && [lead.website, lead.source, lead.observedSignal].some((field) => typeof field === "string" && YOUTUBE_LINK.test(field));
+/** Open leads not scanned yet, whose earlier scans read nothing and may try again, or with a YouTube link scanned by an older version. */
 export const scanDueFilter = (now = new Date()): Record<string, unknown> => ({
   deletedAt: null, doNotContact: { $ne: true }, stage: { $nin: CLOSED },
-  $or: [{ reachScan: { $exists: false } }, { "reachScan.read": 0, "reachScan.wanted": { $gt: 0 }, "reachScan.tries": { $lt: SCAN_TRIES }, "reachScan.at": { $lte: new Date(now.getTime() - SCAN_RETRY_MS) } }],
+  $or: [
+    { reachScan: { $exists: false } },
+    { "reachScan.read": 0, "reachScan.wanted": { $gt: 0 }, "reachScan.tries": { $lt: SCAN_TRIES }, "reachScan.at": { $lte: new Date(now.getTime() - SCAN_RETRY_MS) } },
+    { reachScan: { $exists: true }, "reachScan.v": { $ne: SCAN_VERSION }, $or: [{ website: YOUTUBE_LINK }, { source: YOUTUBE_LINK }, { observedSignal: YOUTUBE_LINK }] },
+  ],
 });
 
 /**
@@ -192,8 +206,9 @@ export async function scanAndSave(database: Database, reader: Reader, lead: AppD
     const outcome = await enrichEngineLead(ctx, run, { leadId: String(lead._id), contactRoutes: findings.routes.map((route) => ({ ...route, publishedByCompany: true })), ...(findings.website ? { website: findings.website } : {}) }, "scan");
     if ("updated" in outcome) added = outcome.updated.routesAdded;
   }
-  const tries = (typeof lead.reachScan?.tries === "number" ? lead.reachScan.tries : 0) + 1;
+  // A YouTube lead's tries under an older version don't count against this one's three.
+  const tries = (!rescanned(lead) && typeof lead.reachScan?.tries === "number" ? lead.reachScan.tries : 0) + 1;
   // Out of time before anything was read: not counted, looked at again next round.
-  if (!(signal.aborted && !findings.read)) await db.collection("opportunities").updateOne({ _id: lead._id }, { $set: { reachScan: { at: now, read: findings.read, wanted: findings.wanted, added, tries } } });
+  if (!(signal.aborted && !findings.read)) await db.collection("opportunities").updateOne({ _id: lead._id }, { $set: { reachScan: { at: now, read: findings.read, wanted: findings.wanted, added, tries, v: SCAN_VERSION } } });
   return { added };
 }

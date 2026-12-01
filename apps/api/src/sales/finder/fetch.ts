@@ -23,6 +23,8 @@ export type FetchImpl = (url: string, init: { headers: Record<string, string>; s
 export const PAGE_TIMEOUT_MS = 15_000;
 export const MAX_PAGE_BYTES = 1_500_000;
 export const MAX_REDIRECTS = 3;
+/** Response headers up to 64 KB: node's default of 16 KB refuses YouTube, whose pages send about 18 KB of headers. */
+export const MAX_HEADER_BYTES = 64 * 1024;
 export const HOST_GAP_MS = 5_000;
 export const HOSTS_IN_FLIGHT = 3;
 /** A robots.txt Crawl-delay above the 5-second gap is honoured, up to a minute. */
@@ -117,7 +119,7 @@ export const nodeFetch: FetchImpl = (url, { headers, signal, address }) => new P
   // Pin the connection to the address that was checked; the host name still goes in the Host header and the TLS name check.
   const lookup = ((_host: string, options: { all?: boolean }, callback: (error: Error | null, address: string | LookupAddress[], family?: number) => void) => options.all ? callback(null, [address]) : callback(null, address.address, address.family)) as unknown as RequestOptions["lookup"];
   const send = target.protocol === "https:" ? httpsRequest : httpRequest;
-  const request = send(target, { method: "GET", headers, signal, agent: false, lookup }, (incoming) => {
+  const request = send(target, { method: "GET", headers, signal, agent: false, lookup, maxHeaderSize: MAX_HEADER_BYTES }, (incoming) => {
     const status = incoming.statusCode ?? 0;
     const head = new Headers();
     for (const [name, value] of Object.entries(incoming.headers)) if (value !== undefined && name !== "set-cookie") for (const one of [value].flat()) head.append(name, one);
@@ -135,13 +137,16 @@ export const nodeFetch: FetchImpl = (url, { headers, signal, address }) => new P
 
 // ---- Reading -------------------------------------------------------------------------------------------------------------------
 
-/** A page that was read: where it was asked for, where it ended up after redirects, and its HTML (cut at 1.5 MB). */
+/** A page that was read: where it was asked for, where it ended up after redirects, and its HTML (cut at 1.5 MB, or the size the read asked for). */
 export type Page = { url: string; finalUrl: string; status: number; html: string; truncated: boolean };
 export type ReadFailure = { failed: "unsafe" | "robots" | "challenge" | "blocked" | "not_html" | "http" | "network"; detail: string; status?: number };
 export type ReadResult = { page: Page } | ReadFailure;
 export type Reader = {
-  /** One page, after robots.txt allows it. `home` marks a site's home page, where a 403 or 429 means the whole site is skipped. Throws only when `signal` aborts. */
-  read: (url: string, signal: AbortSignal, options?: { home?: boolean }) => Promise<ReadResult>;
+  /**
+   * One page, after robots.txt allows it. `home` marks a site's home page, where a 403 or 429 means the whole site is skipped. `maxBytes`
+   * keeps more of a page than the usual 1.5 MB (a YouTube page's data can sit past it). Throws only when `signal` aborts.
+   */
+  read: (url: string, signal: AbortSignal, options?: { home?: boolean; maxBytes?: number }) => Promise<ReadResult>;
   /** A new run: sites whose robots.txt did not answer are asked again. */
   newRun: () => void;
   /** Requests sent since the reader was made (robots.txt included). */
@@ -261,7 +266,7 @@ export function createReader(options: ReaderOptions): Reader {
   }
 
   /** One request without redirects, to the address that was checked; the body is read inside the host's turn. */
-  async function once(url: URL, address: LookupAddress, kind: "page" | "robots", signal: AbortSignal): Promise<{ redirect: string } | { response: Response; body: string; truncated: boolean } | ReadFailure> {
+  async function once(url: URL, address: LookupAddress, kind: "page" | "robots", signal: AbortSignal, pageBytes = maxBytes): Promise<{ redirect: string } | { response: Response; body: string; truncated: boolean } | ReadFailure> {
     const timed = AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]);
     let response: Response;
     try { response = await abortable(fetchImpl(url.href, { headers: headers(kind === "robots" ? "text/plain,*/*;q=0.5" : "text/html,application/xhtml+xml;q=0.9,*/*;q=0.1"), signal: timed, address }), timed); }
@@ -281,7 +286,7 @@ export function createReader(options: ReaderOptions): Reader {
       if (!/^\s*(text\/html|application\/xhtml\+xml)\b/i.test(type)) { drop(); return failure("not_html", "it is not a web page"); }
     } else if (!response.ok) { drop(); return { response, body: "", truncated: false }; }
     try {
-      const { bytes, truncated } = await readCapped(response, kind === "robots" ? MAX_ROBOTS_BYTES : maxBytes, timed);
+      const { bytes, truncated } = await readCapped(response, kind === "robots" ? MAX_ROBOTS_BYTES : pageBytes, timed);
       return { response, body: decode(bytes, response.headers.get("content-type") ?? ""), truncated };
     } catch {
       if (signal.aborted) throw signal.reason;
@@ -290,7 +295,7 @@ export function createReader(options: ReaderOptions): Reader {
   }
 
   /** A request with its redirects (at most 3): every hop's address is checked first (nothing is sent to a private one), then a page's robots.txt. */
-  async function get(start: string, kind: "page" | "robots", signal: AbortSignal): Promise<ReadResult | RobotsAnswer> {
+  async function get(start: string, kind: "page" | "robots", signal: AbortSignal, pageBytes = maxBytes): Promise<ReadResult | RobotsAnswer> {
     let current = start;
     for (let hop = 0; ; hop++) {
       const url = checkUrl(current);
@@ -303,7 +308,7 @@ export function createReader(options: ReaderOptions): Reader {
         if (!verdict.allowed) return failure("robots", verdict.reason);
         if (verdict.crawlDelayMs) gapMs = Math.min(Math.max(gap, verdict.crawlDelayMs), MAX_CRAWL_DELAY_MS);
       }
-      const answer = await turn(url.hostname, signal, () => once(url, address, kind, signal), gapMs);
+      const answer = await turn(url.hostname, signal, () => once(url, address, kind, signal, pageBytes), gapMs);
       if ("failed" in answer) return kind === "robots" ? { failed: answer.detail } : answer;
       if ("redirect" in answer) {
         if (hop >= MAX_REDIRECTS) return kind === "robots" ? { failed: "too many redirects" } : failure("http", "it redirected more than 3 times");
@@ -320,7 +325,7 @@ export function createReader(options: ReaderOptions): Reader {
 
   return {
     read: async (url, signal, readOptions = {}) => {
-      const result = await get(url, "page", signal) as ReadResult;
+      const result = await get(url, "page", signal, readOptions.maxBytes ?? maxBytes) as ReadResult;
       // A home page that refuses us (403) or asks us to slow down (429) closes the whole site: the caller skips it.
       if ("failed" in result && result.failed === "blocked" && !readOptions.home) return { ...result, failed: result.status === 429 ? "blocked" : "http" };
       return result;

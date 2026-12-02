@@ -12,7 +12,7 @@
 import { randomUUID } from "node:crypto";
 import { hostname } from "node:os";
 import type { Document } from "mongodb";
-import { CANADA_TEXT, US_CANADA_OR_NO_COUNTRY, US_OR_CANADA_TEXT, findRunInputSchema, leadMarket, OPEN_DRAFT_STATUSES, postalAddressLine } from "@venture-studio/contracts";
+import { SENDABLE_SAMPLE_STATES, findRunInputSchema, OPEN_DRAFT_STATUSES } from "@venture-studio/contracts";
 import { atomic, type AppDocument, type Database } from "../../db.js";
 import { AppError } from "../../errors.js";
 import { isHeadOf } from "../access.js";
@@ -34,10 +34,11 @@ import { bump, callBudget, callsMade, leadWork, releaseCall, reserveCall, type D
 import { checkVerdict, judgeAnswerSchema, judgeBlocker, judgePrompt, readFailureText, saveVerdict, unreadableVerdict, type ReadPage } from "./judge.js";
 import { anthropicModel, type AskQuestion, type AutopilotModel } from "./model.js";
 import { offerContext } from "./prompt.js";
+import { YOUTUBE_SITE } from "../reach/youtube-links.js";
 import { applySort, checkReply, replyAnswerSchema, replyPrompt } from "./replies.js";
 import { checkReview, draftProblems, reviewAnswerSchema, reviewPrompt, reviewerSession, saveReview } from "./review.js";
 import { STATE, runAsActor, type AutopilotEnv } from "./status.js";
-import { LINKEDIN_PERSON, WRITE_CHANNELS, checkMessage, firstChannelOf, messageReserve, createDraft, firstMessagePrompt, fixPrompt, followUpPrompt, isAutopilotWriter, messageAnswerSchema, messageBlocker, pickChannel, reviseDraft, writerSession, type Purpose, type WriteChannel } from "./write.js";
+import { WRITE_CHANNELS, reachableFilter, checkMessage, firstChannelOf, messageReserve, createDraft, firstMessagePrompt, fixPrompt, followUpPrompt, isAutopilotWriter, messageAnswerSchema, messageBlocker, pickChannel, reviseDraft, writerSession, type Purpose, type WriteChannel } from "./write.js";
 import { footerBlocker } from "../channels/dispatch.js";
 import { unprovenReason } from "../reach/address-check.js";
 
@@ -259,7 +260,7 @@ export function createAutopilot(options: AutopilotOptions): Autopilot {
           if (!lead) return;
           const offer = await offerContext(db, workspaceId, lead);
           const answer = await ask({ event: "sales.autopilot.reply", schema: replyAnswerSchema, ...replyPrompt(lead, offer, activity, await lastSent(lead._id)) }, on);
-          const checked = checkReply(answer, activity.kind);
+          const checked = checkReply(answer, activity.kind, lead);
           await applySort(ctx, String(activity._id), checked.replyType);
           await count({ repliesSorted: 1 });
           if (checked.problem) log({ level: "info", event: "sales.autopilot.reply_not_drafted", ventureId, id: String(activity._id), code: "rule_broken" });
@@ -346,26 +347,23 @@ export function createAutopilot(options: AutopilotOptions): Autopilot {
         }
       };
       // Only leads a channel the venture uses can reach (pickChannel's rules, as a query, so leads nothing can be written to never fill the
-      // candidates): an email address (while there is no postal address, only for a lead whose country is written down and is neither the
-      // US nor Canada); an Instagram profile; a LinkedIn profile of a person (each not to Canada while there is no postal address).
-      // A lead with no country is where the venture says its leads are (`leadsCountry`), when it says so.
-      const hasAddress = Boolean(postalAddressLine(settings));
-      const homeElsewhere = leadMarket({ country: settings.leadsCountry }) === "other";
-      const notCanada: Document = hasAddress ? {} : { country: { $not: CANADA_TEXT } };
-      const routes: Document[] = [];
-      if (settings.allowedChannels.includes("email")) routes.push(hasAddress ? { "contactRoutes.kind": "email" } : { "contactRoutes.kind": "email", country: homeElsewhere ? { $not: US_OR_CANADA_TEXT } : { $type: "string", $not: US_CANADA_OR_NO_COUNTRY } });
-      if (settings.allowedChannels.includes("instagram")) routes.push({ "contactRoutes.kind": "instagram", ...notCanada });
-      if (settings.allowedChannels.includes("linkedin")) routes.push({ contactRoutes: { $elemMatch: { kind: "linkedin", value: LINKEDIN_PERSON } }, ...notCanada });
-      const reachable: Document = routes.length ? { $or: routes } : { _id: { $in: [] } };
+      // candidates: write.ts reachableFilter).
+      const reachable = reachableFilter(settings);
       const contactable = { ...live, ...mine, ...withPacket, doNotContact: { $ne: true }, needsYou: { $ne: true }, "verdict.decision": "recommend", "verdict.overridden": { $ne: true }, "verdict.via": { $ne: "app" } };
       if (auto.followUps && modelReady) await write("follow_up", await leads.find({ $and: [{ ...contactable, stage: "contacted", followUpDueAt: { $lte: now() }, _id: { $nin: await writtenFor("follow_up") }, ...triable(now()) }, reachable] }).sort({ followUpDueAt: 1, _id: 1 }).limit(PASS_LIMITS.followUps * 4).toArray(), PASS_LIMITS.followUps);
-      if (auto.write && modelReady) await write("first_touch", await leads.find({ $and: [{ ...contactable, stage: "approved_for_contact", _id: { $nin: await writtenFor("first_touch") }, ...triable(now()) }, reachable] }).sort({ updatedAt: 1, _id: 1 }).limit(PASS_LIMITS.firstMessages * 4).toArray(), PASS_LIMITS.firstMessages);
+      // A venture whose first messages wait for an approved sample (docs/sales-samples.md) writes them only for leads that have one.
+      const sampled: Document = settings.samplesRequired ? { "sample.state": { $in: [...SENDABLE_SAMPLE_STATES] } } : {};
+      if (auto.write && modelReady) await write("first_touch", await leads.find({ $and: [{ ...contactable, stage: "approved_for_contact", _id: { $nin: await writtenFor("first_touch") }, ...triable(now()), ...sampled }, reachable] }).sort({ updatedAt: 1, _id: 1 }).limit(PASS_LIMITS.firstMessages * 4).toArray(), PASS_LIMITS.firstMessages);
 
       // 6. Judge new leads: the server reads the company's own site; a site that can't be read, or a website that isn't a web address, is
       // held without a model call (with a try counted, so a hold that can't be saved isn't re-read every minute).
       if (auto.judge && modelReady) {
         reader.newRun();
-        const fresh = await leads.find({ ...live, ...mine, ...withPacket, stage: "identified", verdict: null, needsYou: { $ne: true }, doNotContact: { $ne: true }, website: { $type: "string", $ne: "" }, ...triable(now()) }).sort({ createdAt: 1, _id: 1 }).limit(PASS_LIMITS.judge * 4).toArray();
+        // In a venture that waits for samples, a creator whose website is their YouTube channel has no company site to read: Claude judges
+        // it through the connector (the Edithood engine reads the channel and its videos, docs/sales-samples.md section 7), so the autopilot
+        // leaves it instead of holding it. Elsewhere it is held as before, for a person to see.
+        const website = settings.samplesRequired ? { $type: "string", $ne: "", $not: YOUTUBE_SITE } : { $type: "string", $ne: "" };
+        const fresh = await leads.find({ ...live, ...mine, ...withPacket, stage: "identified", verdict: null, needsYou: { $ne: true }, doNotContact: { $ne: true }, website, ...triable(now()) }).sort({ createdAt: 1, _id: 1 }).limit(PASS_LIMITS.judge * 4).toArray();
         let judged = 0;
         for (const lead of fresh) {
           if (judged >= PASS_LIMITS.judge || paused || !(await room())) break;

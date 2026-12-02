@@ -78,6 +78,120 @@ export const verdictSummarySchema = z.object({ verdictId: idSchema, decision: z.
 export const whatsappOptInSchema = z.object({ at: isoDateSchema, by: idSchema, how: z.enum(["they_messaged", "yes_on_call", "yes_by_email", "form"]) });
 /** A person records WhatsApp consent in the app (never Claude): they said yes on a call or by email, or messaged us. `activityId` confirms a call Claude logged. */
 export const whatsappOptInInputSchema = z.object({ how: z.enum(["they_messaged", "yes_on_call", "yes_by_email", "form"]), activityId: idSchema.optional() });
+/**
+ * The practice sample made for a lead (docs/sales-samples.md): a short reel cut from the creator's own public video, shared as a Google Drive
+ * link. Claude (or a person) attaches it; the app checks the link opens for someone who isn't signed in; a person approves it for sending
+ * (never Claude); it is "shared" once a sent message carried the link. Attaching a different link asks for a new approval.
+ */
+export const SAMPLE_STATES = ["to_approve", "approved", "shared"] as const;
+export type SampleState = (typeof SAMPLE_STATES)[number];
+/** What the link check saw, signed out: the file opens, Google asks to sign in (not shared as "anyone with the link"), it is gone, or no clear answer. */
+export const SAMPLE_CHECK_STATES = ["opens", "sign_in", "missing", "unreadable"] as const;
+export type SampleCheckState = (typeof SAMPLE_CHECK_STATES)[number];
+export const sampleSchema = z.object({
+  link: z.string(), video: z.string().default(""), version: z.number().int().min(1).max(9).default(1), note: z.string().default(""),
+  state: z.enum(SAMPLE_STATES), check: z.object({ state: z.enum(SAMPLE_CHECK_STATES), at: isoDateSchema }),
+  attachedAt: isoDateSchema, attachedBy: idSchema, attachedVia: z.string().default("app"),
+  approvedAt: isoDateSchema.optional(), approvedBy: idSchema.optional(), sharedAt: isoDateSchema.optional(),
+});
+export type Sample = z.infer<typeof sampleSchema>;
+/** Attaching a sample: the Drive link, the creator's video it was cut from, which version (at most two per creator) and a short note. */
+export const sampleInputSchema = z.object({
+  link: z.string().trim().min(10).max(500), video: z.string().trim().max(500).optional(), version: z.number().int().min(1).max(9).optional(), note: z.string().trim().max(300).optional(),
+});
+/** Samples that may go out: approved by a person, or already shared. */
+export const SENDABLE_SAMPLE_STATES: readonly SampleState[] = ["approved", "shared"];
+const DRIVE_FILE = /^https?:\/\/(?:drive|docs)\.google\.com\/(?:file\/d\/([A-Za-z0-9_-]{10,200})(?:[/?#]|$)|open\?(?:[^#\s]*&)?id=([A-Za-z0-9_-]{10,200})(?:[&#]|$))/i;
+/** The Google Drive file id in a share link ("…/file/d/<id>/view", "…/open?id=<id>"), or undefined when it isn't a Drive file link. */
+export function driveFileId(link: string): string | undefined {
+  const match = DRIVE_FILE.exec(link.trim());
+  return match ? (match[1] ?? match[2]) : undefined;
+}
+/** The one form a sample link is kept and written in. */
+export const driveViewLink = (fileId: string) => `https://drive.google.com/file/d/${fileId}/view`;
+/**
+ * Whether one link is exactly this sample's file: drive.google.com/file/d/<id>[/view] or drive.google.com/open?id=<id>, the same id (not
+ * a longer one), with at most a "usp" share parameter. A Google redirect, a form, a folder or another file never counts.
+ */
+export function isSampleLink(found: string, sampleLink: unknown): boolean {
+  const fileId = typeof sampleLink === "string" ? driveFileId(sampleLink) : undefined;
+  if (!fileId) return false;
+  let url: URL;
+  try { url = new URL(/^https?:\/\//i.test(found) ? found : `https://${found}`); } catch { return false; }
+  if (url.hostname.toLowerCase() !== "drive.google.com" || url.username || url.password || url.port) return false;
+  const params = [...url.searchParams.keys()];
+  if (url.pathname === "/open") return url.searchParams.get("id") === fileId && params.every((key) => key === "id" || key === "usp");
+  return new RegExp(`^/file/d/${fileId.replace(/[-]/g, "\\-")}(?:/view)?/?$`).test(url.pathname) && params.every((key) => key === "usp");
+}
+const DRIVE_LINKS = /(?:https?:\/\/)?(?:drive|docs)\.google\.com\/[^\s<>"')\]]+/gi;
+/** Whether a message's text carries this sample's link (isSampleLink, in either share form). */
+export function sampleLinkIn(text: string, link: unknown): boolean {
+  return (text.match(DRIVE_LINKS) ?? []).some((found) => isSampleLink(found.replace(/[.,;:!?]+$/, ""), link));
+}
+/** A row of the Samples list (GET /sales/samples): the lead, its sample, and how it can be reached. */
+export const sampleRowSchema = z.object({
+  leadId: idSchema, companyName: z.string(), contactName: z.string(), ventureId: idSchema, ownerId: z.string(), stage: z.string(), country: z.string().optional(),
+  sample: sampleSchema, hasEmail: z.boolean(), instagram: z.string().optional(), doNotContact: z.boolean(),
+});
+export type SampleRow = z.infer<typeof sampleRowSchema>;
+
+/**
+ * Making a sample (docs/sales-samples.md section 7). For a venture whose first messages wait for a sample, the app lists the leads that
+ * want one (the Samples board); the engine chat starts one ("making"), says where it is (the step), and then attaches the finished sample
+ * (the job is "done") or drops the lead with the reason (the footage isn't good enough, the owner said no). A person can put a dropped
+ * lead back on the list ("restored": it wants a sample again, and a reel it already cost still counts for its week).
+ */
+export const SAMPLE_JOB_STATES = ["making", "done", "dropped", "restored"] as const;
+export type SampleJobState = (typeof SAMPLE_JOB_STATES)[number];
+/** Where a sample being made is: Claude checks the footage, it waits for the owner's OK of the footage, the engine builds it, it waits for the owner's Sendable. */
+export const SAMPLE_JOB_STEPS = ["footage_check", "footage_ok_wait", "building", "sendable_wait"] as const;
+export type SampleJobStep = (typeof SAMPLE_JOB_STEPS)[number];
+export const sampleJobSchema = z.object({
+  state: z.enum(SAMPLE_JOB_STATES), step: z.enum(SAMPLE_JOB_STEPS).optional(), note: z.string().default(""), video: z.string().default(""),
+  startedAt: isoDateSchema.optional(), startedBy: idSchema.optional(), startedVia: z.string().optional(), updatedAt: isoDateSchema,
+  /** When the reel's build began (the step first reached "building"): from then on the sample counts for its week, whatever happens to it. */
+  builtAt: isoDateSchema.optional(),
+  doneAt: isoDateSchema.optional(), droppedAt: isoDateSchema.optional(), droppedBy: idSchema.optional(), droppedVia: z.string().optional(), reason: z.string().optional(),
+});
+export type SampleJob = z.infer<typeof sampleJobSchema>;
+/** Starting a sample: the creator's video it will be cut from, the step it starts at (the footage check by default) and a note. */
+export const sampleStartInputSchema = z.object({ video: z.string().trim().max(500).optional(), step: z.enum(SAMPLE_JOB_STEPS).optional(), note: z.string().trim().max(300).optional() });
+export const sampleProgressInputSchema = z.object({ step: z.enum(SAMPLE_JOB_STEPS).optional(), note: z.string().trim().max(300).optional(), video: z.string().trim().max(500).optional() })
+  .refine((value) => Object.values(value).some((field) => field !== undefined), "Say the step, a note or the video");
+export const sampleDropInputSchema = z.object({ reason: z.string().trim().min(3).max(300) });
+
+/**
+ * A creator's uploads, as their channel's Videos tab shows them signed out (the ways-to-reach scan, docs/sales-samples.md section 7): how
+ * many videos in the last 30 days among the ones it lists (Shorts are on their own tab and don't count), and the newest one.
+ */
+export const uploadsSchema = z.object({
+  last30Days: z.number().int().nonnegative(), seen: z.number().int().nonnegative(), channel: z.string().default(""),
+  latest: z.object({ url: z.string(), title: z.string().default(""), ago: z.string().default(""), length: z.string().default("") }).optional(),
+  at: isoDateSchema,
+});
+export type Uploads = z.infer<typeof uploadsSchema>;
+/** The fewest videos in the last 30 days for a creator to count as uploading steadily: a sample is wanted only then. */
+export const SAMPLE_MIN_UPLOADS = 2;
+/** The channels a lead can be reached on now, for the Samples board. */
+export const SAMPLE_REACH_CHANNELS = ["email", "instagram", "linkedin"] as const;
+const boardLeadSchema = z.object({ leadId: idSchema, companyName: z.string(), contactName: z.string(), ventureId: idSchema, country: z.string().optional(), uploads: uploadsSchema.optional().catch(undefined) });
+/** A lead that wants a sample: judged a fit, reachable now, uploading steadily, no sample yet. */
+export const wantedSampleRowSchema = boardLeadSchema.extend({ verdict: z.string(), reach: z.array(z.enum(SAMPLE_REACH_CHANNELS)), instagram: z.string().optional() });
+export type WantedSampleRow = z.infer<typeof wantedSampleRowSchema>;
+export const sampleJobRowSchema = boardLeadSchema.extend({ job: sampleJobSchema });
+export type SampleJobRow = z.infer<typeof sampleJobRowSchema>;
+/** One venture's Samples board (GET /sales/samples/board). */
+export const samplesBoardSchema = z.object({
+  ventureId: idSchema, ventureName: z.string(), required: z.boolean(),
+  /** The venture's number of samples a week, how many were started in the last 7 days, and how many more may start. */
+  perWeek: z.number().int().nonnegative(), startedThisWeek: z.number().int().nonnegative(), room: z.number().int().nonnegative(),
+  /** Best first; the first `room` of them may start this week. */
+  wanted: z.array(wantedSampleRowSchema), making: z.array(sampleJobRowSchema), dropped: z.array(sampleJobRowSchema),
+  /** Leads approved for contact with no sample that don't qualify yet, by why. */
+  notYet: z.object({ notChecked: z.number().int().nonnegative(), notSteady: z.number().int().nonnegative(), noRoute: z.number().int().nonnegative() }),
+});
+export type SamplesBoard = z.infer<typeof samplesBoardSchema>;
+
 export const opportunitySchema = opportunityInputSchema.extend({
   id: idSchema, workspaceId: idSchema, ventureId: idSchema, createdAt: isoDateSchema, updatedAt: isoDateSchema,
   contactRoutes: z.array(contactRouteViewSchema).default([]),
@@ -85,6 +199,12 @@ export const opportunitySchema = opportunityInputSchema.extend({
   lastTouchAt: isoDateSchema.optional(), followUpDueAt: isoDateSchema.optional(), wonAt: isoDateSchema.optional(), deliveryTaskId: idSchema.optional(),
   /** The autopilot's tries on this lead (judging it, writing its first message or follow-up); a value it can't read never breaks a list. */
   autopilot: autopilotItemSchema.optional().catch(undefined),
+  /** The practice sample attached to this lead (sampleSchema); a stored value it can't read never breaks a list. */
+  sample: sampleSchema.optional().catch(undefined),
+  /** The sample being made for this lead, or why it was dropped (sampleJobSchema); a stored value it can't read never breaks a list. */
+  sampleJob: sampleJobSchema.optional().catch(undefined),
+  /** The creator's uploads, from their channel's Videos tab (uploadsSchema). */
+  uploads: uploadsSchema.optional().catch(undefined),
   /** A stored code that is not three letters (written before the check existed) reads as no currency instead of failing the whole list. */
   currency: currencyCodeSchema.optional().catch(undefined),
 });
@@ -275,7 +395,7 @@ export const draftSchema = z.object({
 });
 export type Draft = z.infer<typeof draftSchema>;
 export const draftWithLeadSchema = draftSchema.extend({
-  lead: opportunitySchema.pick({ id: true, companyName: true, contactName: true, city: true, region: true, country: true, stage: true, ownerId: true, ventureId: true, offerId: true, contactRoutes: true, observedSignal: true, verdict: true, whatsappOptIn: true, doNotContact: true }),
+  lead: opportunitySchema.pick({ id: true, companyName: true, contactName: true, city: true, region: true, country: true, stage: true, ownerId: true, ventureId: true, offerId: true, contactRoutes: true, observedSignal: true, verdict: true, whatsappOptIn: true, doNotContact: true, sample: true }),
   needsPersonApproval: z.boolean(), approvalReason: z.enum(["first_batch", "every_message"]).nullable(),
 });
 
@@ -289,7 +409,7 @@ export const HAND_CHANNELS = ["instagram", "linkedin"] as const;
 export const handSendsSchema = z.object({
   items: z.array(draftWithLeadSchema),
   ventures: z.array(z.object({
-    ventureId: idSchema, postalAddress: z.string(), leadsCountry: z.string().default(""),
+    ventureId: idSchema, postalAddress: z.string(), leadsCountry: z.string().default(""), samplesRequired: z.boolean().default(false),
     channels: z.array(z.object({ channel: z.enum(HAND_CHANNELS), allowed: z.boolean(), used: z.number().int().nonnegative(), cap: z.number().int().nonnegative() })),
   })),
 });
@@ -468,6 +588,16 @@ export const salesSettingsSchema = z.object({
    * (and the venture uses Instagram), its one follow-up is an Instagram message a person sends by hand, not a second email.
    */
   followUpOnInstagram: z.boolean().default(false),
+  /**
+   * First messages wait for an approved sample (docs/sales-samples.md): for a venture that opens with a practice reel, no first message is
+   * written by the autopilot or sent by the app for a lead until a person approved its sample for sending.
+   */
+  samplesRequired: z.boolean().default(false),
+  /**
+   * Samples a week (docs/sales-samples.md section 7): how many samples may start in any 7 days. The Samples board lists that many leads to
+   * make next, and starting one more is refused until a week's ones are older than 7 days. A lead dropped at the footage check doesn't count.
+   */
+  samplesPerWeek: z.number().int().min(1).max(50).default(5),
   /** The autopilot (docs/sales-autopilot.md): off until a head switches it on. Saved through PUT /sales/autopilot, never through PUT /sales/settings. */
   autopilot: autopilotSettingsSchema.prefault({}),
 });

@@ -6,6 +6,7 @@ import { CircleAlert, Edit, Mail, MessageCircle, type Icon } from "@/components/
 import { Badge, primaryClass, secondaryClass } from "@/components/studio/primitives";
 import { listPlays } from "@/lib/sales-api";
 import { LeadConsent } from "@/components/sales/lead-consent";
+import { LeadSample } from "@/components/sales/lead-sample";
 import { dealFacts, LeadDeal } from "@/components/sales/lead-deal";
 import { activityHeading } from "@/components/sales/lead-timeline";
 import { callablePhone, emailOf, hostOf, isOverdue, Lock, mailHref, Phone, safeUrl, telHref, timeAgo, VerdictChip, waHref, whatsappTarget, when } from "@/components/sales/sales-ui";
@@ -149,6 +150,7 @@ export function LeadGlance({ lead, activities, canEdit, editingDeal, onEditDeal,
   lead: Lead; activities: Activity[]; canEdit: boolean; editingDeal: boolean; onEditDeal: (editing: boolean) => void; onReadEvidence: () => void; personName: (id: string) => string; onChanged: () => void; onDirty: (key: string, dirty: boolean) => void;
 }) {
   return <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+    {(lead.sample || lead.sampleJob || lead.uploads) && <LeadSample lead={lead} canEdit={canEdit} personName={personName} onChanged={onChanged} className="sm:col-span-2" />}
     <ReachTile lead={lead} activities={activities} canEdit={canEdit} personName={personName} onChanged={onChanged} />
     <DealTile lead={lead} canEdit={canEdit} editing={editingDeal} onEdit={onEditDeal} onSaved={onChanged} onDirty={onDirty} />
     <VerdictTile lead={lead} onReadEvidence={onReadEvidence} />

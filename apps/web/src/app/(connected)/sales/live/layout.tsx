@@ -38,6 +38,7 @@ const TOOLS: Record<string, { title: string; description: string }> = {
   find: { title: "Find leads", description: "A standing search for new companies every working day, or one search now." },
   "do-not-contact": { title: "Do not contact", description: "People and companies we never message or call again." },
   messages: { title: "Send by hand", description: "Instagram and LinkedIn messages that passed review: copy one, send it from your phone, mark it sent." },
+  samples: { title: "Samples", description: "The practice reels made for creators: watch each one and approve it for sending. Its lead's first message waits for that." },
   "save-contact": { title: "Copy from YouTube", description: "Creators whose business email YouTube only shows after a click: copy it once and it's saved on the lead." },
   reports: { title: "Reports", description: "How the pipeline is doing, and how good Claude's judgement has been." },
   setup: { title: "Sales settings", description: "What the app does by itself, and what a venture needs before it can sell." },

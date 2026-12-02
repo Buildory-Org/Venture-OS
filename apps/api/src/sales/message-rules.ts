@@ -1,13 +1,25 @@
 // The message rules Claude's drafts keep, wherever they are written: the connector's tools (mcp/tools-sales.ts) and the autopilot on the
 // server (sales/autopilot). One copy, so neither can drift into a weaker form of the other.
+import { isSampleLink } from "@venture-studio/contracts";
+
+/**
+ * The links a message may carry besides the wa.me line: the lead's approved sample (docs/sales-samples.md), passed by the caller only for
+ * a reply. A found link counts only when it is exactly that Drive file's share link (isSampleLink): never a Google redirect, a form, a
+ * folder, or another file whose id starts the same way.
+ */
+function allowedLink(link: string, allowed: readonly string[]): boolean {
+  // A full stop or comma that ends the sentence is not part of the link.
+  const bare = link.replace(/[.,;:!?)]+$/, "");
+  return allowed.some((sample) => isSampleLink(bare, sample));
+}
 
 /** Links in messages: none, except one wa.me line at the end of an email (the way to invite a WhatsApp reply without a cold first WhatsApp). */
 const WA_LINK = /^(?:https:\/\/)?wa\.me\/\d{8,15}$/i;
 const LINKISH = /(?:https?:\/\/|www\.)[^\s)>\]]+|\b(?:bit\.ly|tinyurl\.com|t\.co|goo\.gl|rb\.gy|cutt\.ly|lnkd\.in|calendly\.com|cal\.com)\/\S*|\b[a-z0-9-]+(?:\.[a-z0-9-]+)*\.(?:com|in|co|net|org|io|app|dev|me|shop|store|biz|info|ai)\/[^\s)>\]]*/gi;
 
-/** Why a message's links break the rule, in plain words, or undefined when they don't. */
-export function linkProblem(body: string, channel: string | undefined): string | undefined {
-  const found = (body.match(LINKISH) ?? []).map((link) => link.replace(/[.,;:!?]+$/, ""));
+/** Why a message's links break the rule, in plain words, or undefined when they don't. `allowed`: the lead's approved sample link, for a reply. */
+export function linkProblem(body: string, channel: string | undefined, allowed: readonly string[] = []): string | undefined {
+  const found = (body.match(LINKISH) ?? []).map((link) => link.replace(/[.,;:!?]+$/, "")).filter((link) => !allowedLink(link, allowed));
   const other = found.filter((link) => !WA_LINK.test(link));
   if (other.length) return `The message contains a link (${other[0]}). Messages carry no links, except one wa.me line at the end of an email. Remove it and save again, or ask a person to edit the draft in the app.`;
   const wa = found.filter((link) => WA_LINK.test(link));
@@ -57,12 +69,12 @@ function linkTokens(text: string): string[] {
  * Why a message breaks the strict link rule, or undefined. `allowWaLastLine`: an email body, whose last line may be the one wa.me link
  * (checked by linkProblem); everything else (a subject, a WhatsApp message) carries no domain at all.
  */
-export function strictLinkProblem(raw: string, allowWaLastLine: boolean): string | undefined {
+export function strictLinkProblem(raw: string, allowWaLastLine: boolean, allowed: readonly string[] = []): string | undefined {
   const text = raw.normalize("NFKC");
   const lines = text.replace(/\r\n/g, "\n").trim().split("\n");
   const last = lines.at(-1)?.trim() ?? "";
   const scanned = allowWaLastLine && WA_LAST_LINE.test(last) ? lines.slice(0, -1).join("\n") : text;
-  const found = linkTokens(scanned);
+  const found = linkTokens(scanned).filter((link) => !allowedLink(link, allowed));
   if (!found.length) return undefined;
   return `The message names a web address or an email address (${found[0]}): mail turns it into a link. Messages carry none, except one wa.me line at the end of an email.`;
 }

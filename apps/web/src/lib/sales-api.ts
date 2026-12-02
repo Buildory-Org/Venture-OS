@@ -2,7 +2,7 @@ import { z } from "zod";
 import {
   activityInputSchema, activityReplyTypeInputSchema, activitySchema, brainItemInputSchema, brainItemSchema, brainItemUpdateSchema, deliveryWorkInputSchema, draftInputSchema, draftReviewInputSchema, draftSchema,
   draftSendInputSchema, draftUpdateSchema, draftVetoInputSchema, draftWithLeadSchema, findRunInputSchema, handSendsSchema, findRunSchema, inboxItemSchema, leadDetailSchema, leadFacetsQuerySchema, leadFacetsSchema, leadListQuerySchema, leadListSchema, pipelineValueQuerySchema, pipelineValueSchema,
-  opportunityInputSchema, opportunitySchema, playInputSchema, playSchema, playUpdateSchema, salesOverviewSchema, successEnvelope, suppressionInputSchema, suppressionSchema,
+  opportunityInputSchema, opportunitySchema, playInputSchema, playSchema, playUpdateSchema, salesOverviewSchema, sampleRowSchema, samplesBoardSchema, successEnvelope, suppressionInputSchema, suppressionSchema,
   updateOpportunitySchema, verdictOverrideInputSchema, verdictSchema, taskSchema, whatsappOptInInputSchema,
 } from "@venture-studio/contracts";
 import { request as send } from "@/lib/studio-api";
@@ -86,6 +86,25 @@ export async function listHandSends(ventureId?: string) {
   return successEnvelope(handSendsSchema).parse(await request(`/v1/sales/hand-sends${ventureId ? `?ventureId=${encodeURIComponent(ventureId)}` : ""}`)).data;
 }
 export type HandSends = z.infer<typeof handSendsSchema>;
+/** Samples (docs/sales-samples.md): a person approves a lead's practice sample for sending (the app checks its link signed out first), or removes it. */
+export async function approveLeadSample(leadId: string) {
+  return successEnvelope(opportunitySchema).parse(await request(`/v1/sales/leads/${id(leadId)}/sample/approve`, { method: "POST" })).data;
+}
+export async function removeLeadSample(leadId: string) {
+  return successEnvelope(opportunitySchema).parse(await request(`/v1/sales/leads/${id(leadId)}/sample`, { method: "DELETE" })).data;
+}
+/** A person puts a lead dropped from the samples list back on it (docs/sales-samples.md section 7). */
+export async function restoreLeadSample(leadId: string) {
+  return successEnvelope(opportunitySchema).parse(await request(`/v1/sales/leads/${id(leadId)}/sample/restore`, { method: "POST" })).data;
+}
+/** The Samples board, per venture: how many may start this week, the leads that want a sample, the ones being made, the dropped ones. */
+export async function samplesBoards(ventureId?: string) {
+  return successEnvelope(z.array(samplesBoardSchema)).parse(await request(`/v1/sales/samples/board${ventureId ? `?ventureId=${encodeURIComponent(ventureId)}` : ""}`)).data;
+}
+/** The Samples list: open leads with a sample, waiting for approval first. */
+export async function listSamples(ventureId?: string) {
+  return successEnvelope(z.array(sampleRowSchema)).parse(await request(`/v1/sales/samples${ventureId ? `?ventureId=${encodeURIComponent(ventureId)}` : ""}`)).data;
+}
 /** "It's theirs": a person vouches for one of the lead's email addresses, so the send queue may mail it (reach/address-check.ts). */
 export async function confirmLeadAddress(leadId: string, value: string) {
   return successEnvelope(opportunitySchema).parse(await request(`/v1/sales/leads/${id(leadId)}/routes/confirm`, json({ value }))).data;

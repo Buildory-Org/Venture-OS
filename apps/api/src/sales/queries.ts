@@ -7,7 +7,7 @@ import type { AppDocument } from "../db.js";
 import { AppError } from "../errors.js";
 import { canEditLead, canSeeVenture, ventureScope } from "./access.js";
 import type { SalesCtx } from "./ctx.js";
-import { MESSAGE_KINDS, MESSAGE_WAITS_FOR_ADDRESS, approvalNeed, canSendNow, decidedWhatsapp, isOpenDraft, needsPersonApproval, sendBlocker } from "./drafts.js";
+import { MESSAGE_KINDS, MESSAGE_WAITS_FOR_ADDRESS, MESSAGE_WAITS_FOR_SAMPLE, approvalNeed, canSendNow, decidedWhatsapp, isOpenDraft, needsPersonApproval, sendBlocker } from "./drafts.js";
 import { sendTargetsFor, shownSendState } from "./channels/dispatch.js";
 import { settingsFor } from "./ctx.js";
 import { leadCard, leadJson, leadSummary, present, whyFor } from "./present.js";
@@ -276,8 +276,8 @@ export async function listHandSends(ctx: SalesCtx, query: { ventureId?: string |
   ]).toArray();
   const theirs = rows.filter((row) => canEditLead(ctx.actor, row.lead));
   const { plays, settings, approval } = await approvalContext(ctx, theirs);
-  // Ready to send, or ready but for the venture's postal address (a lead in Canada): the page shows those as waiting for it.
-  const ready = theirs.filter((row) => { const blocker = sendBlocker(row, row.lead, plays.get(String(row.playId)), settings.get(String(row.ventureId))); return blocker === undefined || blocker === MESSAGE_WAITS_FOR_ADDRESS; })
+  // Ready to send, or ready but for the venture's postal address (a lead in Canada) or an approved sample: the page shows those as waiting.
+  const ready = theirs.filter((row) => { const blocker = sendBlocker(row, row.lead, plays.get(String(row.playId)), settings.get(String(row.ventureId))); return blocker === undefined || blocker === MESSAGE_WAITS_FOR_ADDRESS || blocker === MESSAGE_WAITS_FOR_SAMPLE; })
     .sort((a, b) => Number(b.purpose === "follow_up") - Number(a.purpose === "follow_up")).slice(0, HAND_LIMIT);
   const versions = await versionsOf(ctx, ready);
   const ventureIds = [...new Set([...(query.ventureId ? [query.ventureId] : []), ...ready.map((row) => String(row.ventureId))])];
@@ -288,7 +288,7 @@ export async function listHandSends(ctx: SalesCtx, query: { ventureId?: string |
       { $group: { _id: "$kind", n: { $sum: 1 } } },
     ]).toArray();
     const used = new Map(sent.map((row) => [String(row._id), row.n]));
-    return { ventureId, postalAddress: venture.postalAddress, leadsCountry: venture.leadsCountry, channels: HAND_CHANNELS.map((channel) => ({ channel, allowed: venture.allowedChannels.includes(channel), used: used.get(channel) ?? 0, cap: venture.dailyCaps[channel] })) };
+    return { ventureId, postalAddress: venture.postalAddress, leadsCountry: venture.leadsCountry, samplesRequired: venture.samplesRequired, channels: HAND_CHANNELS.map((channel) => ({ channel, allowed: venture.allowedChannels.includes(channel), used: used.get(channel) ?? 0, cap: venture.dailyCaps[channel] })) };
   }));
   return { items: ready.map((row) => draftWithLead(row, approval(row), versions)), ventures };
 }

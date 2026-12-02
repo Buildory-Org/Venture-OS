@@ -3,7 +3,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import type { ClientSession } from "mongodb";
 import type { z } from "zod";
-import { DRAFT_CLOSED_REASONS, OPEN_DRAFT_STATUSES, VERSIONED_DRAFT_PURPOSES, type activityInputSchema, type opportunityInputSchema, type updateOpportunitySchema } from "@venture-studio/contracts";
+import { DRAFT_CLOSED_REASONS, OPEN_DRAFT_STATUSES, VERSIONED_DRAFT_PURPOSES, sampleLinkIn, type activityInputSchema, type opportunityInputSchema, type updateOpportunitySchema } from "@venture-studio/contracts";
 import { atomic, type AppDb, type AppDocument } from "../db.js";
 import { AppError } from "../errors.js";
 import { assertOwnerInVenture, canEditLead, canSeeVenture, canWriteIn, forbidden, isHeadOf, notFound } from "./access.js";
@@ -532,6 +532,9 @@ export async function applyActivity(ctx: SalesCtx, lead: AppDocument, input: z.i
   try {
     const update: Record<string, unknown> = { $set: { ...plan.set, updatedAt: now } };
     if (plan.unset.length) update.$unset = Object.fromEntries(plan.unset.map((field) => [field, ""]));
+    // A sent message that carries the lead's approved sample link shares it (docs/sales-samples.md).
+    const sample = lead.sample as { state?: unknown; link?: unknown } | undefined;
+    if (plan.direction === "out" && sample?.state === "approved" && sampleLinkIn(input.body ?? "", sample.link)) Object.assign(update.$set as Record<string, unknown>, { "sample.state": "shared", "sample.sharedAt": plan.at });
     // The plan was made from this stage: if the lead moved meanwhile the activity does not overwrite it (an opt-out always applies).
     const written = await ctx.db.collection("opportunities").updateOne({ _id: lead._id, workspaceId: ctx.workspaceId, ...(plan.suppress ? {} : { stage: lead.stage }) }, update, { session });
     if (!written.matchedCount) throw new AppError(409, "CONFLICT", "This lead changed while the activity was being logged: reload it and try again");

@@ -6,8 +6,9 @@
 // POST /sales/leads/:id/drafts (one open version per channel: openSiblings) and a rewrite as PATCH /sales/drafts/:id, as the person the
 // autopilot works as, via "claude", with the writer's session id (`auto-w:<uuid>`). Every draft goes to review.
 import { randomUUID } from "node:crypto";
+import type { Document } from "mongodb";
 import { z } from "zod";
-import { EXIT_STAGES, PRE_CONTACT_STAGES, addressMissing, directMessageFooter } from "@venture-studio/contracts";
+import { CANADA_TEXT, EXIT_STAGES, PRE_CONTACT_STAGES, US_CANADA_OR_NO_COUNTRY, US_OR_CANADA_TEXT, addressMissing, directMessageFooter, leadMarket, postalAddressLine } from "@venture-studio/contracts";
 import { atomic, type AppDocument } from "../../db.js";
 import { AppError } from "../../errors.js";
 import { auditSales, settingsFor, type SalesCtx } from "../ctx.js";
@@ -56,8 +57,31 @@ export const personVerdict = (lead: AppDocument) => Boolean(lead.verdict?.overri
  * else an Instagram message, else a LinkedIn one, when the venture uses that channel, the lead has the profile and (for a lead in Canada)
  * the venture has its postal address.
  */
-export function pickChannel(lead: AppDocument, drafts: readonly AppDocument[], purpose: "first_touch" | "follow_up", settings: Pick<SalesSettings, "allowedChannels" | "postalAddress" | "optOutLine" | "leadsCountry"> & Partial<Pick<SalesSettings, "followUpOnInstagram">>): WriteChannel | undefined {
-  const usable = (channel: WriteChannel) => settings.allowedChannels.includes(channel) && hasRouteFor(lead, channel) && !addressMissing(settings, lead, channel === "email" ? "email" : "message");
+type ReachSettings = Pick<SalesSettings, "allowedChannels" | "postalAddress" | "optOutLine" | "leadsCountry">;
+/** Whether a cold message can go to this lead on this channel now: the venture uses it, the lead has the route, and the address rule allows it. */
+const usableFor = (lead: AppDocument, settings: ReachSettings) => (channel: WriteChannel) => settings.allowedChannels.includes(channel) && hasRouteFor(lead, channel) && !addressMissing(settings, lead, channel === "email" ? "email" : "message");
+/** The channels a first message could go to this lead on now (pickChannel's rules), best first. */
+export function reachChannels(lead: AppDocument, settings: ReachSettings): WriteChannel[] {
+  return WRITE_CHANNELS.filter(usableFor(lead, settings));
+}
+/**
+ * The same rules as a query, close but not exact (pickChannel decides): an email address (while there is no postal address, only for a
+ * lead whose country is written down and is neither the US nor Canada); an Instagram profile; a LinkedIn profile of a person (each not to
+ * Canada while there is no postal address). A lead with no country is where the venture says its leads are (`leadsCountry`).
+ */
+export function reachableFilter(settings: ReachSettings): Document {
+  const hasAddress = Boolean(postalAddressLine(settings));
+  const homeElsewhere = leadMarket({ country: settings.leadsCountry }) === "other";
+  const notCanada: Document = hasAddress ? {} : { country: { $not: CANADA_TEXT } };
+  const routes: Document[] = [];
+  if (settings.allowedChannels.includes("email")) routes.push(hasAddress ? { "contactRoutes.kind": "email" } : { "contactRoutes.kind": "email", country: homeElsewhere ? { $not: US_OR_CANADA_TEXT } : { $type: "string", $not: US_CANADA_OR_NO_COUNTRY } });
+  if (settings.allowedChannels.includes("instagram")) routes.push({ "contactRoutes.kind": "instagram", ...notCanada });
+  if (settings.allowedChannels.includes("linkedin")) routes.push({ contactRoutes: { $elemMatch: { kind: "linkedin", value: LINKEDIN_PERSON } }, ...notCanada });
+  return routes.length ? { $or: routes } : { _id: { $in: [] } };
+}
+
+export function pickChannel(lead: AppDocument, drafts: readonly AppDocument[], purpose: "first_touch" | "follow_up", settings: ReachSettings & Partial<Pick<SalesSettings, "followUpOnInstagram">>): WriteChannel | undefined {
+  const usable = usableFor(lead, settings);
   if (purpose === "follow_up") {
     const channel = firstChannelOf(drafts);
     // Email first, then Instagram: the venture's switch, when the lead can get one (section 3f).
@@ -115,14 +139,15 @@ const HANDLE_IN_TEXT = /(?:^|[\s(["'])@[A-Za-z0-9._]{2,}/;
  * The answer as a message the server saves, or the rule it breaks: for email a subject and a body, no links (but one wa.me line); for an
  * Instagram or LinkedIn message a body alone (the subject is dropped), short enough for the app, with no link at all; no price before a reply.
  */
-export function checkMessage(answer: MessageAnswer, purpose: Purpose, channel: WriteChannel = "email", reserve = 0): { subject?: string; body: string } | { problem: string } {
+/** `allowed`: the lead's approved sample link, which a reply alone may carry (docs/sales-samples.md). */
+export function checkMessage(answer: MessageAnswer, purpose: Purpose, channel: WriteChannel = "email", reserve = 0, allowed: readonly string[] = []): { subject?: string; body: string } | { problem: string } {
   const body = answer.body.replace(/\r\n/g, "\n").trim();
   if (channel !== "email") {
     if (!body) return { problem: "The message is empty" };
     // `reserve`: the lines added under it when it is copied (a lead in Canada: the opt-out line and the postal address).
     const most = (channel === "instagram" ? MESSAGE_LIMITS.instagram : purpose === "first_touch" ? MESSAGE_LIMITS.linkedinNote : MESSAGE_LIMITS.linkedin) - reserve;
     if (body.length > most) return { problem: `The ${CHANNEL_WORDS[channel].name} message is longer than ${Math.max(0, most)} characters${reserve ? " (with the opt-out line and address added under it)" : ""}` };
-    const links = linkProblem(body, channel) ?? strictLinkProblem(body, false);
+    const links = linkProblem(body, channel, allowed) ?? strictLinkProblem(body, false, allowed);
     if (links) return { problem: links };
     if (HANDLE_IN_TEXT.test(body)) return { problem: "The message names an @handle: say it in words instead" };
     if (purpose !== "reply" && PRICE_IN_TEXT.test(body)) return { problem: "First messages and follow-ups carry no price: say it on the call" };
@@ -134,7 +159,7 @@ export function checkMessage(answer: MessageAnswer, purpose: Purpose, channel: W
   if (!body) return { problem: "The message is empty" };
   if (body.length > 5_000) return { problem: "The message is longer than 5,000 characters" };
   // A subject carries no link at all (not even wa.me: that is only the email's last line).
-  const links = linkProblem(body, "email") ?? linkProblem(subject, "subject") ?? strictLinkProblem(body, true) ?? strictLinkProblem(subject, false);
+  const links = linkProblem(body, "email", allowed) ?? linkProblem(subject, "subject") ?? strictLinkProblem(body, true, allowed) ?? strictLinkProblem(subject, false);
   if (links) return { problem: links };
   if (purpose !== "reply" && PRICE_IN_TEXT.test(`${subject} ${body}`)) return { problem: "First messages and follow-ups carry no price: say it on the call" };
   return { subject, body };

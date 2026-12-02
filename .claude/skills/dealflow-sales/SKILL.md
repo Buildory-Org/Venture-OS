@@ -68,6 +68,7 @@ is a whole step: do all of it, then report.
 | follow-ups, reply text | `steps/draft.md` |
 | "they replied", "log: …", a call happened | `steps/replies.md` |
 | "send today's Instagram list from Chrome", "send N from Chrome" | `steps/instagram-chrome.md` (only when asked in this chat, with a yes to that batch) |
+| "next sample", "make a sample", "attach the sample for <creator>", a finished reel to put on its lead | `steps/samples.md` |
 | the weekly review, "how did we do", what is working | `steps/weekly.md` |
 
 A prompt that needs something no tool does (sorting the type of a reply that arrived by itself, sending, approving, confirming

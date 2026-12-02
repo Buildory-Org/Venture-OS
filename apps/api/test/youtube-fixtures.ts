@@ -1,0 +1,4 @@
+// Pages as YouTube writes them, for the reach scan and samples tests.
+
+/** A channel's Videos tab as YouTube writes it: one lockup per video, with its id, title, age and length. */
+export const videosPage = (items: [string, string, string, string][]) => `<html><script>var ytInitialData = {"contents":[${items.map(([id, title, ago, length]) => `{"richItemRenderer":{"content":{"lockupViewModel":{"contentImage":{"thumbnailViewModel":{"overlays":[{"thumbnailBottomOverlayViewModel":{"badges":[{"thumbnailBadgeViewModel":{"text":"${length}","badgeStyle":"THUMBNAIL_OVERLAY_BADGE_STYLE_DEFAULT"}}]}}]}},"metadata":{"lockupMetadataViewModel":{"title":{"content":${JSON.stringify(title)}},"metadata":{"contentMetadataViewModel":{"metadataRows":[{"metadataParts":[{"text":{"content":"1.2K views"}},{"text":{"content":"recent"},"accessibilityLabel":"${ago}"}]}]}}}},"contentId":"${id}","contentType":"LOCKUP_CONTENT_TYPE_VIDEO"}}}}`).join(",")}]};</script></html>`;

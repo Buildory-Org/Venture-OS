@@ -43,7 +43,7 @@ export function salesSettingsRoutes(database: Database): Router {
     const body = (req.body ?? {}) as Record<string, unknown>;
     const input = salesSettingsInputSchema.parse(body);
     const before = await loadSettings(db, ctx.workspaceId, ventureId);
-    for (const key of ["postalAddress", "optOutLine", "leadsCountry", "followUpOnInstagram"] as const) if (!(key in body)) (input as Record<string, unknown>)[key] = before[key];
+    for (const key of ["postalAddress", "optOutLine", "leadsCountry", "followUpOnInstagram", "samplesRequired", "samplesPerWeek"] as const) if (!(key in body)) (input as Record<string, unknown>)[key] = before[key];
     const changed = (Object.keys(input) as (keyof typeof input)[]).filter((key) => JSON.stringify(input[key]) !== JSON.stringify(before[key]));
     const now = new Date();
     await atomic(database, async (session) => {

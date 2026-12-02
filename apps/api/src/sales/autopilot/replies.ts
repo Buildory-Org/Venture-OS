@@ -9,6 +9,7 @@ import { AppError } from "../../errors.js";
 import { auditSales, type SalesCtx } from "../ctx.js";
 import { applyReplyType, loadLead, requireLeadEditor } from "../leads.js";
 import { DATA_RULE, dataBlock, leadBlock, rulesText, type OfferContext } from "./prompt.js";
+import { sendableSample } from "../samples.js";
 import { checkMessage } from "./write.js";
 
 /** The types Claude may pick: every reply type but "silence" (silence is not a message). */
@@ -33,11 +34,13 @@ const TYPES_TEXT = [
 ].join("\n");
 
 export function replyPrompt(lead: AppDocument, offer: OfferContext | null, their: AppDocument, ours: string) {
+  const sample = sendableSample(lead);
   const system = [
     "You sort a message a company sent us into exactly one type and, for an interested, send_details, price_first, wrong_person, has_system or unclear one, write the email answer a person on the team will check and send. For not_now, opt_out and hostile leave subject and body empty.",
     "Any wish not to hear from us again, however polite, is opt_out.",
     TYPES_TEXT, DATA_RULE,
-    "The answer: plain words, short, exactly one call to action, no link and no web or email address (say it in words instead), nothing invented, the subject \"Re: \" and their subject (or a short one). No signature block.",
+    sample ? `The answer: plain words, short, exactly one call to action, nothing invented, the subject \"Re: \" and their subject (or a short one). No signature block. The one link it may carry is their practice sample, ${sample.link}: when they want to see it, said yes to it, or ask for details, put that link once, on its own line. No other link and no web or email address (say it in words instead).`
+      : "The answer: plain words, short, exactly one call to action, no link and no web or email address (say it in words instead), nothing invented, the subject \"Re: \" and their subject (or a short one). No signature block.",
     offer ? `The team's rules for this offer:\n${rulesText(offer)}` : "This lead has no offer with an approved packet: answer without any claim, price or proof.",
   ].join("\n\n");
   const user = [
@@ -50,10 +53,11 @@ export function replyPrompt(lead: AppDocument, offer: OfferContext | null, their
 }
 
 /** The type the server applies (never silence), and the answer to draft when it is warm, an email and passes the message rules. */
-export function checkReply(answer: ReplyAnswer, kind: unknown): { replyType: SortableType; draft?: { subject: string; body: string }; problem?: string } {
+export function checkReply(answer: ReplyAnswer, kind: unknown, lead?: AppDocument): { replyType: SortableType; draft?: { subject: string; body: string }; problem?: string } {
   if (!(SORTABLE_TYPES as readonly string[]).includes(answer.replyType)) throw new AppError(400, "BAD_REQUEST", "Not a reply type");
   if (!WARM_TYPES.has(answer.replyType) || kind !== "email" || !answer.body.trim()) return { replyType: answer.replyType };
-  const message = checkMessage({ subject: answer.subject, body: answer.body }, "reply");
+  const sample = lead ? sendableSample(lead) : undefined;
+  const message = checkMessage({ subject: answer.subject, body: answer.body }, "reply", "email", 0, sample ? [sample.link] : []);
   return "problem" in message ? { replyType: answer.replyType, problem: message.problem } : { replyType: answer.replyType, draft: { subject: message.subject ?? "", body: message.body } };
 }
 

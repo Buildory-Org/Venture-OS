@@ -27,7 +27,7 @@ import { auditSales, settingsFor, type SalesCtx } from "../ctx.js";
 import { changedSince, draftChanged, expectedVersion, isOpenDraft, sendBlocker } from "../drafts.js";
 import { applyActivity, claimSendSlot, closeOtherVersions, defined, loadLead, markHandled, payloadHash, requireLeadEditor, versionBlocker } from "../leads.js";
 import { calendarOf } from "../settings.js";
-import { hasCountryCode, normalizePhone } from "../suppression.js";
+import { hasCountryCode, inIndia, normalizePhone } from "../suppression.js";
 import { localDay } from "../workdays.js";
 import { ACCOUNTS, canUseAccount, chooseSendAccount, missingSecrets, openSecrets, pickSendAccount, type ChannelEnv } from "./accounts.js";
 import { emailMessageId } from "./email/provider.js";
@@ -146,9 +146,7 @@ const beingSent = (draft: AppDocument) => new AppError(409, "CONFLICT", isUnconf
 type Route = { kind?: unknown; value?: unknown };
 const routesOf = (lead: AppDocument): Route[] => (Array.isArray(lead.contactRoutes) ? lead.contactRoutes : []);
 const routeValue = (lead: AppDocument, kind: string) => routesOf(lead).find((route) => route.kind === kind && typeof route.value === "string" && route.value.trim())?.value as string | undefined;
-const INDIA = new Set(["india", "in", "ind", "bharat", "republicofindia"]);
-/** A lead in India, or whose country nobody wrote down: a number without a country code is read as Indian (+91). */
-const inIndia = (country: unknown) => { const name = typeof country === "string" ? country.toLowerCase().replace(/[^a-z]/g, "") : ""; return !name || INDIA.has(name); };
+
 
 type Contact = { externalUserId?: unknown; username?: unknown; accountId?: unknown; leadId?: unknown };
 /**

@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { Router } from "express";
 import { z } from "zod";
-import { activityInputSchema, activityReplyTypeInputSchema, deliveryWorkInputSchema, idSchema, leadFacetsQuerySchema, leadListQuerySchema, pipelineValueQuerySchema, opportunityInputSchema, timezoneSchema, updateOpportunitySchema, verdictInputSchema, verdictOverrideInputSchema, whatsappOptInInputSchema } from "@venture-studio/contracts";
+import { SAMPLE_STATES, sampleDropInputSchema, sampleProgressInputSchema, sampleStartInputSchema, activityInputSchema, activityReplyTypeInputSchema, deliveryWorkInputSchema, idSchema, sampleInputSchema, leadFacetsQuerySchema, leadListQuerySchema, pipelineValueQuerySchema, opportunityInputSchema, timezoneSchema, updateOpportunitySchema, verdictInputSchema, verdictOverrideInputSchema, whatsappOptInInputSchema } from "@venture-studio/contracts";
 import { atomic, type Database } from "../db.js";
 import { AppError } from "../errors.js";
 import { jsonValue } from "../json.js";
@@ -12,6 +12,7 @@ import { sendTargetsFor, shownSendState } from "../sales/channels/dispatch.js";
 import { createDeliveryWork } from "../sales/delivery.js";
 import { applyActivity, applyReplyType, createLead, discardOpenDrafts, loadLead, markHandled, payloadHash, requireLeadEditor, stageNote, updateLead } from "../sales/leads.js";
 import { saveCheck } from "../sales/reach/address-check.js";
+import { approveSample, attachSample, dropSample, listSamples, removeSample, restoreSample, sampleProgress, samplesBoards, startSample } from "../sales/samples.js";
 import { youtubeChannelOf } from "../sales/reach/scan.js";
 import { leadJson, present } from "../sales/present.js";
 import { pipelineValue } from "../sales/revenue.js";
@@ -94,6 +95,66 @@ export function salesLeadRoutes(database: Database): Router {
     await db.collection("opportunities").updateOne({ _id: lead._id }, { $set: { updatedAt: now } });
     await auditSales(ctx, "sales.lead.address_confirmed", "lead", String(lead._id), String(lead.ventureId));
     res.json(ok(leadJson((await db.collection("opportunities").findOne({ _id: lead._id }))!)));
+  });
+
+  // The practice sample on a lead (sales/samples.ts, docs/sales-samples.md): attach or replace it (Claude too), approve it for sending (a
+  // person only, after a fresh signed-out check of the link), or take it off.
+  router.post("/leads/:id/sample", async (req, res) => {
+    const ctx = salesCtx(database, req);
+    const lead = await loadLead(ctx, idSchema.parse(req.params.id));
+    res.json(ok(leadJson(await attachSample(ctx, lead, sampleInputSchema.parse(req.body ?? {})))));
+  });
+
+  router.post("/leads/:id/sample/approve", async (req, res) => {
+    const ctx = salesCtx(database, req);
+    const lead = await loadLead(ctx, idSchema.parse(req.params.id));
+    res.json(ok(leadJson(await approveSample(ctx, lead))));
+  });
+
+  router.delete("/leads/:id/sample", async (req, res) => {
+    const ctx = salesCtx(database, req);
+    const lead = await loadLead(ctx, idSchema.parse(req.params.id));
+    res.json(ok(leadJson(await removeSample(ctx, lead))));
+  });
+
+  // Making a sample (docs/sales-samples.md section 7): start it (Claude too), say where it is, drop the lead with the reason, or (a person
+  // only) put a dropped lead back on the list.
+  router.post("/leads/:id/sample/start", async (req, res) => {
+    const ctx = salesCtx(database, req);
+    const lead = await loadLead(ctx, idSchema.parse(req.params.id));
+    res.json(ok(leadJson(await startSample(ctx, lead, sampleStartInputSchema.parse(req.body ?? {})))));
+  });
+
+  router.post("/leads/:id/sample/progress", async (req, res) => {
+    const ctx = salesCtx(database, req);
+    const lead = await loadLead(ctx, idSchema.parse(req.params.id));
+    res.json(ok(leadJson(await sampleProgress(ctx, lead, sampleProgressInputSchema.parse(req.body ?? {})))));
+  });
+
+  router.post("/leads/:id/sample/drop", async (req, res) => {
+    const ctx = salesCtx(database, req);
+    const lead = await loadLead(ctx, idSchema.parse(req.params.id));
+    res.json(ok(leadJson(await dropSample(ctx, lead, sampleDropInputSchema.parse(req.body ?? {})))));
+  });
+
+  router.post("/leads/:id/sample/restore", async (req, res) => {
+    const ctx = salesCtx(database, req);
+    const lead = await loadLead(ctx, idSchema.parse(req.params.id));
+    res.json(ok(leadJson(await restoreSample(ctx, lead))));
+  });
+
+  // The Samples board: per venture, the leads that want a sample, the ones being made and the dropped ones.
+  router.get("/samples/board", async (req, res) => {
+    const ctx = salesCtx(database, req);
+    const query = z.object({ ventureId: idSchema.optional() }).parse(req.query);
+    res.json(ok(jsonValue(await samplesBoards(ctx, query.ventureId))));
+  });
+
+  // The Samples list: open leads with a sample, to approve first.
+  router.get("/samples", async (req, res) => {
+    const ctx = salesCtx(database, req);
+    const query = z.object({ ventureId: idSchema.optional(), state: z.enum(SAMPLE_STATES).optional() }).parse(req.query);
+    res.json(ok(jsonValue(await listSamples(ctx, query))));
   });
 
   // "Copy from YouTube": open leads with a YouTube channel and no email address yet, for a person to copy the business email YouTube shows

@@ -10,7 +10,7 @@ export const SUPPRESS_KEYS_VERSION = 2;
 /** Mail providers and big platforms: a suppression or match on these would hit unrelated companies. */
 const SHARED_DOMAINS = new Set([
   "gmail.com", "googlemail.com", "yahoo.com", "yahoo.in", "yahoo.co.in", "outlook.com", "hotmail.com", "live.com", "msn.com", "icloud.com", "me.com", "rediffmail.com", "proton.me", "protonmail.com", "aol.com", "zoho.com", "gmx.com", "mail.com",
-  "facebook.com", "instagram.com", "linkedin.com", "twitter.com", "x.com", "youtube.com", "google.com", "wa.me", "whatsapp.com", "justdial.com", "indiamart.com", "tradeindia.com", "sulekha.com", "wixsite.com", "wordpress.com", "blogspot.com", "business.site", "godaddysites.com", "weebly.com", "carrd.co", "linktr.ee",
+  "facebook.com", "instagram.com", "linkedin.com", "twitter.com", "x.com", "youtube.com", "youtu.be", "google.com", "wa.me", "whatsapp.com", "justdial.com", "indiamart.com", "tradeindia.com", "sulekha.com", "wixsite.com", "wordpress.com", "blogspot.com", "business.site", "godaddysites.com", "weebly.com", "carrd.co", "linktr.ee",
 ]);
 
 export function isSharedDomain(domain: string): boolean {
@@ -49,6 +49,10 @@ export function extractEmails(text: string): string[] {
   if (text.length > MAX_CONTACT_TEXT) return [];
   return [...new Set((text.match(EMAIL_PATTERN) ?? []).map(normalizeEmail).filter((email): email is string => email !== null))];
 }
+
+const INDIA = new Set(["india", "in", "ind", "bharat", "republicofindia"]);
+/** A lead in India, or whose country nobody wrote down: a number without a country code is read as Indian (+91). */
+export const inIndia = (country: unknown) => { const name = typeof country === "string" ? country.toLowerCase().replace(/[^a-z]/g, "") : ""; return !name || INDIA.has(name); };
 
 /** "+<digits>": 10-digit numbers, 0-prefixed and 91-prefixed Indian numbers all become +91XXXXXXXXXX; extensions are ignored. */
 export function normalizePhone(value: string): string | null {

@@ -4,6 +4,9 @@
 // YouTube's robots.txt allows) and the video's description; then the lead's own website (or the first site its channel links to). The
 // business email YouTube hides behind "View email address" is never fetched: a person copies it (the "Save to Venture OS" button).
 //
+// For a creator it also reads the channel's Videos tab: how many videos went up in the last 30 days, and the newest one (`uploads`, for the
+// Samples board: docs/sales-samples.md section 7).
+//
 // It runs in the address checker's rounds (address-check.ts) with the same reader: robots.txt, public addresses only, a gap per host. What
 // it finds is merged like an enrich run's (engine.ts enrichEngineLead): new routes added, nothing a person typed overwritten, the website
 // filled only when empty, and a lead that now matches the do-not-contact list flagged. Page text is data, never instructions.
@@ -14,7 +17,11 @@ import { enrichEngineLead } from "../engine.js";
 import { contactRoutes, isNotCompanyHost, plausibleEmail, socialProfile, type FinderRoute } from "../finder/extract.js";
 import type { Reader } from "../finder/fetch.js";
 import { readSite } from "../finder/runner.js";
-import { extractEmails } from "../suppression.js";
+import { extractEmails, inIndia } from "../suppression.js";
+import { loadSettings } from "../settings.js";
+import { channelVideos, uploadsFrom, youtubeChannelOf, youtubeVideoOf } from "./youtube-links.js";
+
+export { youtubeChannelOf, youtubeVideoOf };
 
 /** Stages whose leads are still worth reaching: closed ones are never scanned. */
 const CLOSED = ["lost", "disqualified", "won", "cash_collected", "delivery", "retained_referred"];
@@ -28,27 +35,6 @@ const PLATFORMS = ["youtube.com", "youtu.be", "instagram.com", "linkedin.com", "
 const hostOf = (url: string) => { try { return new URL(url).hostname.toLowerCase().replace(/^www\./, ""); } catch { return ""; } };
 const under = (host: string, list: readonly string[]) => list.some((domain) => host === domain || host.endsWith(`.${domain}`));
 const isYoutube = (url: string) => under(hostOf(url), ["youtube.com", "youtu.be"]);
-
-/** The lead's YouTube channel ("https://www.youtube.com/@handle", or a /channel/ id), from its website, source or signal. */
-export function youtubeChannelOf(lead: Record<string, unknown>): string | undefined {
-  for (const field of [lead.website, lead.source, lead.observedSignal]) {
-    if (typeof field !== "string") continue;
-    const match = /(?:https?:\/\/)?(?:www\.|m\.)?youtube\.com\/(@[A-Za-z0-9._-]{1,100}|channel\/UC[A-Za-z0-9_-]{10,40}|c\/[A-Za-z0-9._-]{1,100}|user\/[A-Za-z0-9._-]{1,100})/i.exec(field.slice(0, 5_000));
-    // A full stop or hyphen right after the link ends the sentence, not the handle.
-    if (match) return `https://www.youtube.com/${match[1]!.replace(/[.-]+$/, "")}`;
-  }
-  return undefined;
-}
-
-/** The video the lead was found from ("https://www.youtube.com/watch?v=…"), from its source, website or signal. */
-export function youtubeVideoOf(lead: Record<string, unknown>): string | undefined {
-  for (const field of [lead.source, lead.website, lead.observedSignal]) {
-    if (typeof field !== "string") continue;
-    const match = /(?:youtube\.com\/watch\?(?:[^\s"'#]*&)?v=|youtu\.be\/|youtube\.com\/shorts\/)([A-Za-z0-9_-]{11})/i.exec(field.slice(0, 5_000));
-    if (match) return `https://www.youtube.com/watch?v=${match[1]}`;
-  }
-  return undefined;
-}
 
 /** A JSON string literal's text ("…@…\n…") as plain text; undefined if it isn't one. */
 function jsonText(raw: string): string | undefined { try { return JSON.parse(`"${raw}"`) as string; } catch { return undefined; } }
@@ -84,7 +70,11 @@ function routesInText(text: string, sourceUrl: string): FinderRoute[] {
   return routes;
 }
 
-export type ScanFindings = { routes: FinderRoute[]; website?: string; read: number; /** Pages it meant to read: 0 when the lead has no channel or site of its own to read. */ wanted: number };
+export type ScanFindings = {
+  routes: FinderRoute[]; website?: string; read: number; /** Pages it meant to read: 0 when the lead has no channel or site of its own to read. */ wanted: number;
+  /** The channel's uploads, when its Videos tab was read (none listed: zero). */ uploads?: ReturnType<typeof uploadsFrom>;
+  /** What became of the Videos tab: read, read but listing no video, or not read (tried again later); undefined with no channel. */ videos?: "read" | "empty" | "failed";
+};
 
 /** The channel a page belongs to: a video's owner (ownerProfileUrl, its /@handle) or a channel page's own link (vanityChannelUrl). */
 export function youtubeOwnerOf(html: string): string | undefined {
@@ -102,8 +92,10 @@ const sameChannel = (a: string | undefined, b: string | undefined) => Boolean(a 
  * found from belongs to it (the video's owner, as YouTube's page says). A video is read only when its owner is that channel: a lead found as a
  * guest on someone else's show never gets the host's email. With neither, nothing on YouTube is read.
  */
-export async function scanLead(reader: Reader, lead: AppDocument, signal: AbortSignal): Promise<ScanFindings> {
+export async function scanLead(reader: Reader, lead: AppDocument, signal: AbortSignal, now = new Date()): Promise<ScanFindings> {
   const routes: FinderRoute[] = [];
+  let uploads: ScanFindings["uploads"];
+  let videoTab: ScanFindings["videos"];
   let read = 0;
   let wanted = 0;
   let linkedSite: string | undefined;
@@ -139,6 +131,14 @@ export async function scanLead(reader: Reader, lead: AppDocument, signal: AbortS
           else if (!linkedSite && !under(hostOf(link), PLATFORMS) && !isNotCompanyHost(hostOf(link))) linkedSite = link;
         }
       }
+      // The Videos tab. A YouTube page that lists no video (a channel with only Shorts, or none) is zero uploads; a page that isn't
+      // YouTube's channel page at all (a wall, a changed page) says nothing, and is tried again later.
+      wanted++;
+      const tab = await page(`${channel}/videos`);
+      const videos = tab ? channelVideos(tab.html) : [];
+      if (videos.length) { uploads = uploadsFrom(videos, channel, now); videoTab = "read"; }
+      else if (tab && tab.html.includes("ytInitialData")) { uploads = uploadsFrom([], channel, now); videoTab = "empty"; }
+      else videoTab = "failed";
     }
     const own = typeof lead.website === "string" && lead.website.trim() && !isYoutube(lead.website) && !isNotCompanyHost(hostOf(/^https?:\/\//i.test(lead.website) ? lead.website : `https://${lead.website}`)) ? lead.website.trim() : undefined;
     const site = own ?? linkedSite;
@@ -153,7 +153,7 @@ export async function scanLead(reader: Reader, lead: AppDocument, signal: AbortS
     if (!signal.aborted) throw error;
   }
   const website = !(typeof lead.website === "string" && lead.website.trim() && !isYoutube(lead.website)) && linkedSite ? homesOf(linkedSite)[0] : undefined;
-  return { routes, ...(website ? { website } : {}), read, wanted };
+  return { routes, ...(website ? { website } : {}), ...(uploads ? { uploads } : {}), ...(videoTab ? { videos: videoTab } : {}), read, wanted };
 }
 
 function homesOf(website: string): string[] {
@@ -170,19 +170,28 @@ export const SCAN_RETRY_MS = 24 * 3_600_000;
 export const SCAN_TRIES = 3;
 /**
  * The scan's version, kept on each lead (`reachScan.v`). Version 2 reads YouTube at all: before it the reader refused every YouTube page
- * (their headers were over node's limit), so a lead with a YouTube link scanned by an older version is scanned once more.
+ * (their headers were over node's limit). Version 3 also reads the channel's Videos tab (`uploads`). A lead with a YouTube link scanned by
+ * an older version is scanned once more.
  */
-export const SCAN_VERSION = 2;
+export const SCAN_VERSION = 3;
+/** A creator's uploads are read again after 14 days while the lead has no sample (the Samples board wants creators who upload steadily). */
+export const UPLOADS_FRESH_MS = 14 * 24 * 3_600_000;
 const YOUTUBE_LINK = /youtube\.com\/|youtu\.be\//i;
 /** A lead scanned by an older version that the new one should scan again from its first try. */
 const rescanned = (lead: AppDocument) => lead.reachScan?.v !== SCAN_VERSION && [lead.website, lead.source, lead.observedSignal].some((field) => typeof field === "string" && YOUTUBE_LINK.test(field));
-/** Open leads not scanned yet, whose earlier scans read nothing and may try again, or with a YouTube link scanned by an older version. */
+/**
+ * Open leads not scanned yet, whose earlier scans read nothing and may try again, with a YouTube link scanned by an older version, whose
+ * Videos tab couldn't be read (tried again a day later, three times in all), or whose uploads were read more than 14 days ago and that have
+ * no sample yet (not looked at again within a day of the last scan, and not after three failed reads of the tab).
+ */
 export const scanDueFilter = (now = new Date()): Record<string, unknown> => ({
   deletedAt: null, doNotContact: { $ne: true }, stage: { $nin: CLOSED },
   $or: [
     { reachScan: { $exists: false } },
     { "reachScan.read": 0, "reachScan.wanted": { $gt: 0 }, "reachScan.tries": { $lt: SCAN_TRIES }, "reachScan.at": { $lte: new Date(now.getTime() - SCAN_RETRY_MS) } },
     { reachScan: { $exists: true }, "reachScan.v": { $ne: SCAN_VERSION }, $or: [{ website: YOUTUBE_LINK }, { source: YOUTUBE_LINK }, { observedSignal: YOUTUBE_LINK }] },
+    { "reachScan.v": SCAN_VERSION, "reachScan.videos": "failed", "reachScan.videoTries": { $lt: SCAN_TRIES }, "reachScan.at": { $lte: new Date(now.getTime() - SCAN_RETRY_MS) } },
+    { "uploads.at": { $lte: new Date(now.getTime() - UPLOADS_FRESH_MS) }, "reachScan.at": { $lte: new Date(now.getTime() - SCAN_RETRY_MS) }, "reachScan.videoTries": { $not: { $gte: SCAN_TRIES } }, sample: { $exists: false } },
   ],
 });
 
@@ -193,10 +202,15 @@ export const scanDueFilter = (now = new Date()): Record<string, unknown> => ({
  */
 export async function scanAndSave(database: Database, reader: Reader, lead: AppDocument, now: Date, signal: AbortSignal): Promise<{ added: number }> {
   const db: AppDb = database.db;
-  const findings = await scanLead(reader, lead, signal);
+  const findings = await scanLead(reader, lead, signal, now);
   // Each route once (by kind and value), at most the 20 a lead holds.
   const seen = new Set<string>();
-  findings.routes = findings.routes.filter((route) => { const key = `${route.kind}:${route.value.toLowerCase()}`; if (seen.has(key)) return false; seen.add(key); return true; }).slice(0, 20);
+  // A number written without its country code is taken as Indian (suppression.ts normalizePhone): for a lead elsewhere (its own country,
+  // else its venture's "leads are in") that "+91…" would be wrong, so those are dropped. A number written with its own code, or a WhatsApp
+  // link, keeps its country and stays.
+  const country = typeof lead.country === "string" && lead.country.trim() ? lead.country : (await loadSettings(db, String(lead.workspaceId), String(lead.ventureId)).catch(() => undefined))?.leadsCountry;
+  const abroad = !inIndia(country);
+  findings.routes = findings.routes.filter((route) => !(abroad && route.kind === "phone" && route.value.startsWith("+91"))).filter((route) => { const key = `${route.kind}:${route.value.toLowerCase()}`; if (seen.has(key)) return false; seen.add(key); return true; }).slice(0, 20);
   let added = 0;
   const owner = await db.collection("users").findOne({ _id: lead.ownerId, status: "active" }, { projection: { email: 1, name: 1 } });
   const actor = owner ? await actorFor(db, { id: String(owner._id), email: String(owner.email ?? ""), name: String(owner.name ?? "") }) : undefined;
@@ -208,7 +222,10 @@ export async function scanAndSave(database: Database, reader: Reader, lead: AppD
   }
   // A YouTube lead's tries under an older version don't count against this one's three.
   const tries = (!rescanned(lead) && typeof lead.reachScan?.tries === "number" ? lead.reachScan.tries : 0) + 1;
+  // The Videos tab's failed reads in a row (a read, or an empty tab, starts again from zero).
+  const videoTries = findings.videos === "failed" ? (lead.reachScan?.videos === "failed" && lead.reachScan?.v === SCAN_VERSION ? Number(lead.reachScan.videoTries ?? 0) : 0) + 1 : undefined;
+  const reachScan = { at: now, read: findings.read, wanted: findings.wanted, added, tries, v: SCAN_VERSION, ...(findings.videos ? { videos: findings.videos } : {}), ...(videoTries ? { videoTries } : {}) };
   // Out of time before anything was read: not counted, looked at again next round.
-  if (!(signal.aborted && !findings.read)) await db.collection("opportunities").updateOne({ _id: lead._id }, { $set: { reachScan: { at: now, read: findings.read, wanted: findings.wanted, added, tries, v: SCAN_VERSION } } });
+  if (!(signal.aborted && !findings.read)) await db.collection("opportunities").updateOne({ _id: lead._id }, { $set: { reachScan, ...(findings.uploads ? { uploads: findings.uploads } : {}) } });
   return { added };
 }

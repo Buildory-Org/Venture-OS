@@ -10,6 +10,7 @@ import { AppError } from "../errors.js";
 import { canSeeVenture, canWriteIn, isHeadOf, notFound } from "./access.js";
 import type { SalesCtx } from "./ctx.js";
 import { createLead, stopContactWork, suppressedBy } from "./leads.js";
+import { channelWebsitePattern, youtubeChannelOf } from "./reach/youtube-links.js";
 import { SUPPRESS_KEYS_VERSION, isSharedDomain, leadSuppressKeys, normalizeCompany, normalizeDomain, normalizeEmail, normalizePhone, sameCity, suppressionKey } from "./suppression.js";
 import { stampRoutes } from "./reach/address-check.js";
 
@@ -56,6 +57,12 @@ export async function firstActivePipeline(ctx: SalesCtx, ventureId: string): Pro
  */
 export async function findDuplicateLead(ctx: SalesCtx, ventureId: string, lead: { companyName: string; website?: string | undefined; city?: string | undefined }): Promise<AppDocument | null> {
   const leads = ctx.db.collection("opportunities");
+  // A creator's website is their YouTube channel (a shared domain): a lead of the venture whose website is the same channel is the same creator.
+  const channel = lead.website ? youtubeChannelOf({ website: lead.website }) : undefined;
+  if (channel) {
+    const twin = await leads.findOne({ workspaceId: ctx.workspaceId, ventureId, website: channelWebsitePattern(channel) }, { projection: { _id: 1, companyName: 1 } });
+    if (twin) return twin;
+  }
   const domain = lead.website ? normalizeDomain(lead.website) : null;
   if (domain && !isSharedDomain(domain)) {
     const twin = await leads.findOne({ workspaceId: ctx.workspaceId, ventureId, suppressKeys: suppressionKey("domain", domain) }, { projection: { _id: 1, companyName: 1 } });

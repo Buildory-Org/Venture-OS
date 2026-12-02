@@ -12,6 +12,7 @@ import { auditSales, settingsFor, type SalesCtx } from "../ctx.js";
 import { needsPersonApproval, reviewOutcome } from "../drafts.js";
 import { defined, loadLead } from "../leads.js";
 import { PRICE_IN_TEXT, linkProblem, strictLinkProblem } from "../message-rules.js";
+import { sendableSample } from "../samples.js";
 import { notifyApprovalNeeded } from "../notify.js";
 import { DATA_RULE, dataBlock, leadBlock, rulesText, type OfferContext } from "./prompt.js";
 
@@ -54,7 +55,10 @@ export function draftProblems(draft: AppDocument, lead: AppDocument): string[] {
   const problems: string[] = [];
   if (lead.doNotContact) problems.push("The lead is on the do-not-contact list: this must not be sent");
   if (draft.channel === "email" && !String(draft.subject ?? "").trim()) problems.push("An email needs a subject");
-  const links = linkProblem(body, String(draft.channel)) ?? strictLinkProblem(body, draft.channel === "email") ?? strictLinkProblem(String(draft.subject ?? ""), false);
+  // A reply may carry the lead's approved sample link (docs/sales-samples.md); no other message may.
+  const sample = draft.purpose === "reply" ? sendableSample(lead) : undefined;
+  const allowed = sample ? [sample.link] : [];
+  const links = linkProblem(body, String(draft.channel), allowed) ?? strictLinkProblem(body, draft.channel === "email", allowed) ?? strictLinkProblem(String(draft.subject ?? ""), false);
   if (links) problems.push(links);
   if (draft.purpose !== "reply" && PRICE_IN_TEXT.test(`${String(draft.subject ?? "")} ${body}`)) problems.push("First messages and follow-ups carry no price: say it on the call");
   return problems.map((problem) => problem.slice(0, 300));

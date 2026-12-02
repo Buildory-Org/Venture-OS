@@ -141,10 +141,10 @@ const MCP_ROUTES: [string, RegExp][] = [
   ["GET", /^\/v1\/classes$/], ["GET", /^\/v1\/classes\/[A-Za-z0-9_-]+\/applications$/], ["POST", /^\/v1\/classes\/[A-Za-z0-9_-]+\/applications$/],
   ["PATCH", /^\/v1\/classes\/[A-Za-z0-9_-]+\/applications\/[A-Za-z0-9_-]+\/review$/],
   // Sales (Dealflow Sales connector, /mcp/sales): what the sales tools read and write. The older /v1/opportunities and /v1/pipelines writes are not reachable. Approving plays, brain items and drafts, marking drafts sent or vetoed or discarded,
-  // overriding verdicts, deleting leads, delivery work, handling the inbox and the do-not-contact list stay in the app: Claude never approves its own work.
-  ["GET", /^\/v1\/sales\/(overview|inbox|drafts|plays|brain|offers|leads|suppression|find-runs|settings|reports|daybreak)$/], ["GET", /^\/v1\/sales\/(leads|offers)\/[A-Za-z0-9_-]+$/], // leads/:id, leads/facets and offers/:id
+  // overriding verdicts, deleting leads, approving or removing a sample or putting a dropped lead back on the samples list, delivery work, handling the inbox and the do-not-contact list stay in the app: Claude never approves its own work.
+  ["GET", /^\/v1\/sales\/(overview|inbox|drafts|plays|brain|offers|leads|suppression|find-runs|settings|reports|daybreak|samples)$/], ["GET", /^\/v1\/sales\/samples\/board$/], ["GET", /^\/v1\/sales\/(leads|offers|drafts)\/[A-Za-z0-9_-]+$/], // leads/:id, leads/facets, offers/:id and drafts/:id (revise_draft reads a reply's lead)
   // Offers: Claude proposes a new offer or a new draft version (POST /offers); editing, approving, discarding and the offer's state stay in the app.
-  ["POST", /^\/v1\/sales\/(leads|plays|brain|offers|find-runs)$/], ["POST", /^\/v1\/sales\/leads\/[A-Za-z0-9_-]+\/(verdicts|drafts|activities|enrich)$/],
+  ["POST", /^\/v1\/sales\/(leads|plays|brain|offers|find-runs)$/], ["POST", /^\/v1\/sales\/leads\/[A-Za-z0-9_-]+\/(verdicts|drafts|activities|enrich|sample|sample\/start|sample\/progress|sample\/drop)$/],
   ["PATCH", /^\/v1\/sales\/(leads|drafts)\/[A-Za-z0-9_-]+$/], ["POST", /^\/v1\/sales\/drafts\/[A-Za-z0-9_-]+\/review$/],
   // Calendar: reading, scheduling, and answering invitations (editing and cancelling stay in the app).
   // Venture context and skills, read-only (they are written in the app).

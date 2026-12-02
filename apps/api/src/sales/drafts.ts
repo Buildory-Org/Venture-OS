@@ -1,7 +1,7 @@
 // Draft state machine: draft -> in_review -> ready | needs_changes; edits return to in_review; sent, vetoed and discarded end it.
 // Written by Claude or a person, reviewed in a separate pass, sent by a person (docs/sales-dealflow.md sections 1 and 5). One exception: a
 // reply a person writes in the app is ready at once, approved by them (`isOwnReply`), and their edits keep it ready.
-import { OPEN_DRAFT_STATUSES, PRE_CONTACT_STAGES, addressMissing, placeholderIn } from "@venture-studio/contracts";
+import { OPEN_DRAFT_STATUSES, PRE_CONTACT_STAGES, SENDABLE_SAMPLE_STATES, addressMissing, placeholderIn } from "@venture-studio/contracts";
 import type { AppDocument } from "../db.js";
 import { AppError } from "../errors.js";
 import type { Via } from "./access.js";
@@ -101,7 +101,9 @@ export const channelOf = (draft: Record<string, any>): string => (draft.channel 
 /** Why a draft cannot be marked sent right now, or undefined when it can. */
 /** An Instagram or LinkedIn first message or follow-up to a lead in Canada while the venture has no postal address (docs/sales-channels.md 3d). */
 export const MESSAGE_WAITS_FOR_ADDRESS = "This lead is in Canada, whose law asks every sales message, Instagram and LinkedIn too, for the sender's postal address and a way to opt out: add the address in Sales settings first";
-type SendSettings = Pick<SalesSettings, "approvalMode" | "allowedChannels"> & Partial<Pick<SalesSettings, "postalAddress" | "leadsCountry">>;
+/** A first message for a venture whose first messages wait for an approved sample (docs/sales-samples.md), to a lead without one. */
+export const MESSAGE_WAITS_FOR_SAMPLE = "This venture's first messages wait for an approved sample: attach this lead's sample and approve it for sending first";
+type SendSettings = Pick<SalesSettings, "approvalMode" | "allowedChannels"> & Partial<Pick<SalesSettings, "postalAddress" | "leadsCountry" | "samplesRequired">>;
 
 export function sendBlocker(draft: AppDocument, lead: AppDocument, play: AppDocument | null | undefined, settings?: SendSettings): string | undefined {
   if (draft.status === "sent") return "This draft was already marked sent";
@@ -114,6 +116,7 @@ export function sendBlocker(draft: AppDocument, lead: AppDocument, play: AppDocu
   if (draft.channel === "whatsapp" && !lead.whatsappOptIn) return "No WhatsApp message goes out before the lead opts in (they message first, or say yes on a call or by email)";
   if (settings && !settings.allowedChannels.includes(channelOf(draft) as never)) return `This venture does not use ${channelOf(draft)} for outreach (see its sales settings)`;
   if (settings && (draft.channel === "instagram" || draft.channel === "linkedin") && (draft.purpose === "first_touch" || draft.purpose === "follow_up") && addressMissing(settings, lead, "message")) return MESSAGE_WAITS_FOR_ADDRESS;
+  if (settings?.samplesRequired && draft.purpose === "first_touch" && !(SENDABLE_SAMPLE_STATES as readonly string[]).includes(String((lead.sample as { state?: unknown } | undefined)?.state ?? ""))) return MESSAGE_WAITS_FOR_SAMPLE;
   if (needsPersonApproval(draft, play, settings)) return settings?.approvalMode === "person_approves_every_message" ? "This venture needs a person's approval for every message before it is sent" : "The first batch of a play needs a person's approval before it is sent";
   return undefined;
 }

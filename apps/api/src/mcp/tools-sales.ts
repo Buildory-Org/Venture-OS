@@ -6,7 +6,8 @@ import { LEGACY_BRAIN_KINDS } from "../sales/offers.js";
 import { CHANNEL_WORDS, PURPOSE_WORDS, channelWithArticle, firstMessageStillDue, isOpenDraft, isWhatsappDecided } from "../sales/drafts.js";
 import { PRICE_IN_TEXT, linkProblem } from "../sales/message-rules.js";
 import { LINKEDIN_PERSON } from "../sales/autopilot/write.js";
-import { cityKey, sameCity } from "../sales/suppression.js";
+import { channelKey, youtubeChannelOf } from "../sales/reach/youtube-links.js";
+import { cityKey, isSharedDomain, sameCity } from "../sales/suppression.js";
 import { APP_REVIEWS, ASK_CLAUDE, FULL_RUN_PROMPT, type CityCount, guided, settingsLine, startNext, startSay, theBatch, viewHint, waitingLine } from "./sales-guided.js";
 import { newSession, requireSession, salesApi, sessionField, sessionModeOf } from "./sales-session.js";
 import { offerBook, offerLine, offerNameField, usable, type OfferRow } from "./tools-offers.js";
@@ -303,6 +304,26 @@ export function registerSalesTools(tool: Register, ctx: ToolContext, look: Look)
     return [...ids];
   }
 
+  /** The lead's approved (or already shared) sample link: the one link a reply may carry (docs/sales-samples.md). */
+  const sampleLinks = (lead: any): string[] => lead?.sample && ["approved", "shared"].includes(lead.sample.state) && typeof lead.sample.link === "string" ? [lead.sample.link] : [];
+  const SAMPLE_STATE_WORDS: Record<string, string> = { to_approve: "attached, waiting for a person to approve it for sending in the app", approved: "approved for sending", shared: "shared: a sent message carried its link" };
+  const SAMPLE_CHECK_WORDS: Record<string, string> = { opens: "opens for anyone with the link", sign_in: "asks for a sign-in: in Drive it must be shared as Anyone with the link", missing: "not found for someone signed out: it isn't shared as Anyone with the link, or it was deleted", unreadable: "couldn't be checked" };
+  const sampleView = (sample: any, tz: string): Row | undefined => sample ? compact({
+    link: sample.link, video: sample.video || undefined, version: sample.version, state: SAMPLE_STATE_WORDS[sample.state] ?? sample.state, linkCheck: SAMPLE_CHECK_WORDS[sample.check?.state] ?? "not checked",
+    note: clip(sample.note, 300), attachedAt: localTime(sample.attachedAt, tz), approvedAt: localTime(sample.approvedAt, tz), sharedAt: localTime(sample.sharedAt, tz),
+  }) : undefined;
+
+  /** The sample being made for a lead, or why it was dropped (docs/sales-samples.md section 7). */
+  const STEP_WORDS: Record<string, string> = { footage_check: "checking the footage", footage_ok_wait: "waiting for the owner's OK of the footage", building: "the engine is building the reel", sendable_wait: "waiting for the owner's Sendable" };
+  const jobView = (job: any, tz: string): Row | undefined => job ? compact({
+    state: job.state === "making" ? "being made" : job.state === "done" ? "done: the sample is attached" : job.state === "restored" ? "put back on the samples list by a person: it wants a sample again" : "dropped", step: job.state === "making" ? STEP_WORDS[job.step] ?? job.step : undefined,
+    note: clip(job.note, 300), video: job.video || undefined, startedAt: localTime(job.startedAt, tz), lastNews: localTime(job.updatedAt, tz), reason: job.state === "dropped" ? clip(job.reason, 300) : undefined, droppedAt: localTime(job.droppedAt, tz),
+  }) : undefined;
+  /** A creator's uploads in one line ("4 videos in the last 30 days; newest “Title”, 3 days ago, 12:04"). */
+  const uploadsLine = (uploads: any): string | undefined => uploads && typeof uploads.last30Days === "number"
+    ? `${plural(uploads.last30Days, "video")} in the last 30 days (of the ${uploads.seen} its Videos tab lists)${uploads.latest ? `; newest “${clip(uploads.latest.title, 120)}”${uploads.latest.ago ? `, ${uploads.latest.ago}` : ""}${uploads.latest.length ? `, ${uploads.latest.length} long` : ""}` : ""}`
+    : undefined;
+
   const leadRow = async (lead: any, tz: string): Promise<Row> => compact({
     leadId: lead.id, company: clip(lead.companyName, 160), city: lead.city, stage: lead.stage, offer: await offers.nameOf(lead.offerId), verdict: verdictLine(lead.verdict), needsYou: lead.needsYou || undefined, doNotContact: lead.doNotContact || undefined,
     owner: await owner(lead.ownerId), nextAction: clip(lead.nextAction, 120), due: localTime(lead.nextActionAt, tz), category: clip(lead.category, 80), url: leadUrl(ctx, lead.id),
@@ -543,6 +564,9 @@ export function registerSalesTools(tool: Register, ctx: ToolContext, look: Look)
       }),
       contactRoutes: (lead.contactRoutes as any[] | undefined)?.map((route) => compact({ kind: route.kind, value: clip(route.value, 200), label: clip(route.label, 80), sourceUrl: route.sourceUrl, publishedByCompany: route.publishedByCompany === false ? false : undefined, ...(route.kind === "email" ? { checked: CHECK_WORDS[String(route.check?.state ?? "")] ?? "not checked yet" } : {}) })),
       addressRule,
+      sample: sampleView(lead.sample, tz),
+      sampleBeingMade: lead.sample ? undefined : jobView(lead.sampleJob, tz),
+      uploads: uploadsLine(lead.uploads), latestVideo: lead.uploads?.latest?.url,
       verdicts: await Promise.all((detail.verdicts as any[]).slice(0, 3).map((verdict) => verdictView(verdict, tz))),
       drafts: (detail.drafts as any[]).filter((draft) => draft.status !== "discarded").slice(0, 6).map((draft) => draftView(draft, tz, sessionId)),
       timeline: (detail.activities as any[]).slice(0, 12).map((activity) => activityView(activity, tz)),
@@ -705,7 +729,8 @@ export function registerSalesTools(tool: Register, ctx: ToolContext, look: Look)
     if (input.channel === "whatsapp" && !lead.whatsappOptIn) throw new ToolError("No cold first WhatsApp: the lead has not opted in (they message us first, or say yes on a call or by email). Write an email that ends with the wa.me link line, or a call opener.", 409);
     if (input.channel === "email" && !input.subject) throw new ToolError("An email draft needs a subject.");
     if (input.purpose === "follow_up" && lead.stage === "contacted" && (detail.drafts as any[]).some((item) => item.purpose === "follow_up" && item.status === "sent")) throw new ToolError("This lead already had its one follow-up. Sequences stop there: a person decides what comes next.", 409);
-    const linkIssue = linkProblem(input.body, input.channel);
+    // A reply may carry the lead's approved sample link (docs/sales-samples.md); nothing else may, and no other message may carry it.
+    const linkIssue = linkProblem(input.body, input.channel, input.purpose === "reply" ? sampleLinks(lead) : []);
     if (linkIssue) throw new ToolError(linkIssue);
     // The same text saved twice in this conversation (a retry) returns the first draft.
     const twin = (detail.drafts as any[]).find((item) => item.authorSessionId === sessionId && item.channel === input.channel && item.body === input.body && isOpenDraft(item));
@@ -822,7 +847,12 @@ export function registerSalesTools(tool: Register, ctx: ToolContext, look: Look)
     if ("answer" in target) return target.answer;
     return maybeOnce("revise_draft", requestId, { ...input, draftId: target.id }, async () => {
       if (input.subject === undefined && input.body === undefined) throw new ToolError("Say what to change: a new subject or a new body.");
-      const linkIssue = input.body ? linkProblem(input.body, input.channel) : undefined;
+      let linkIssue = input.body ? linkProblem(input.body, input.channel) : undefined;
+      if (linkIssue && input.body) {
+        // A reply may carry its lead's approved sample link (docs/sales-samples.md).
+        const current = await api<any>("GET", `/drafts/${enc(target.id)}`);
+        if (current.purpose === "reply") linkIssue = linkProblem(input.body, input.channel ?? current.channel, sampleLinks(current.lead));
+      }
       if (linkIssue) throw new ToolError(linkIssue);
       const draft = await api<any>("PATCH", `/drafts/${enc(target.id)}`, { ...(input.subject !== undefined ? { subject: input.subject } : {}), ...(input.body !== undefined ? { body: input.body } : {}), sessionId: input.sessionId }, "edit drafts for this lead");
       return guided("Fixed, and sent back to review. A different chat has to review it again.", ["Fix the next draft that came back", "Open a new chat and say “review drafts”", "Open it in the app"],
@@ -937,6 +967,128 @@ export function registerSalesTools(tool: Register, ctx: ToolContext, look: Look)
       compact({ leadId, company: clip(lead.companyName, 160), changed, stage: lead.stage, offer: await offers.nameOf(lead.offerId, lead.ventureId), nextAction: clip(lead.nextAction, 160), nextActionAt: localTime(lead.nextActionAt, SALES_ZONE), url: leadUrl(ctx, leadId) }));
   });
 
+  // ---- Samples (docs/sales-samples.md) --------------------------------------------------------------------------------------
+
+  tool("attach_sample", "sales:write", {
+    title: "Attach sample", annotations: writes(true),
+    description: "Attach the practice sample made for a lead (a short reel cut from the creator's own public video) as its Google Drive link, or replace the one it has. Upload the voice-only send copy to Drive, shared as Anyone with the link, then attach that link here with the creator's video it was cut from. The app opens the link signed out and says what it saw. A person then approves the sample for sending in the app (never Claude): only then may first messages go out where the venture waits for samples, and only then may a reply carry the link. Attaching a different link asks for that approval again.",
+    inputSchema: z.object({
+      ...leadRef, sessionId: sessionField,
+      link: z.string().trim().min(10).max(500).describe("The Google Drive file link: drive.google.com/file/d/<id>/view or drive.google.com/open?id=<id>"),
+      video: httpsUrl.optional().describe("The creator's video the sample was cut from"),
+      version: z.number().int().min(1).max(9).optional().describe("Which version this is (at most two per creator)"),
+      note: z.string().trim().max(300).optional().describe("One line for the person approving it: the moment it is cut from, the style"),
+      requestId: optionalRequestId,
+    }),
+  }, async ({ sessionId, link, video, version, note, requestId, leadId: givenId, company }) => {
+    await requireSession(ctx, sessionId, "work");
+    const picked = await pickLead({ leadId: givenId, company });
+    if ("answer" in picked) return picked.answer;
+    return maybeOnce("attach_sample", requestId, { leadId: picked.id, link, video, version, note }, async () => {
+      const lead = await api<any>("POST", `/leads/${enc(picked.id)}/sample`, compact({ link, video, version, note }), "attach a sample to this lead");
+      const sample = lead.sample;
+      const opens = sample?.check?.state === "opens";
+      const name = String(lead.companyName ?? "the lead");
+      return guided(
+        opens ? `Attached the sample to ${name}: the link opens for anyone with it. A person approves it for sending in the app.` : `Attached the sample to ${name}, but its link ${SAMPLE_CHECK_WORDS[sample?.check?.state] ?? "couldn't be checked"}. Fix the sharing in Drive, then attach it again.`,
+        opens ? ["Attach the next sample", "See the samples waiting for approval", "Open it in the app"] : ["Fix the link and attach it again", "Look at the lead", "Open it in the app"],
+        compact({ leadId: lead.id, company: clip(lead.companyName, 160), sample: sampleView(sample, SALES_ZONE), then: SAMPLE_STATE_WORDS[sample?.state] ?? undefined, url: leadUrl(ctx, lead.id) }),
+      );
+    });
+  });
+
+  tool("list_samples", "sales:read", {
+    title: "List samples", annotations: READ_ONLY,
+    description: "The leads that have a practice sample attached, to approve first, then approved, then shared: each with its Drive link, the link check, and whether the lead has an email or an Instagram profile. Optionally for one venture or one state.",
+    inputSchema: z.object({ ventureId: id.optional(), state: z.enum(["to_approve", "approved", "shared"]).optional(), timezone: timezoneField }),
+  }, async ({ ventureId, state, timezone }) => {
+    const tz = zone(timezone);
+    const rows = await api<any[]>("GET", `/samples?${new URLSearchParams(compact({ ventureId, state }) as Record<string, string>)}`);
+    const waiting = rows.filter((row) => row.sample?.state === "to_approve").length;
+    return guided(rows.length ? `${plural(rows.length, "sample")}${waiting ? `, ${waiting} waiting for a person to approve ${waiting === 1 ? "it" : "them"} in the app` : ""}.` : "No samples attached yet.",
+      rows.length ? ["Open the samples in the app", "Attach another sample", "Go back to today's overview"] : ["Attach a sample to a lead", "Go back to today's overview", "Find new companies"],
+      { samples: rows.map((row) => compact({ leadId: row.leadId, company: clip(row.companyName, 160), stage: row.stage, country: row.country, email: row.hasEmail || undefined, instagram: row.instagram, sample: sampleView(row.sample, tz), url: leadUrl(ctx, row.leadId) })), url: `${base(ctx)}/samples` });
+  });
+
+  tool("wanted_samples", "sales:read", {
+    title: "Samples to make", annotations: READ_ONLY,
+    description: "The Samples board, for the chat that makes samples (the Edithood engine): per venture whose first messages wait for a sample, how many samples may still start this week, the leads that want one (approved for contact, reachable now, uploading steadily, no sample yet; best first, each with its newest video), the ones being made and where they are, the dropped ones, and how many approved leads don't qualify yet and why. Take the first wanted lead, then start_sample.",
+    inputSchema: z.object({ ventureId: id.optional(), timezone: timezoneField }),
+  }, async ({ ventureId, timezone }) => {
+    const tz = zone(timezone);
+    const boards = await api<any[]>("GET", `/samples/board${ventureId ? `?ventureId=${enc(ventureId)}` : ""}`);
+    if (!boards.length) return guided("No venture waits for samples: switch on “First messages wait for an approved sample” in a venture's Sales settings.", ["Open the Sales settings", "Go back to today's overview", "List the samples attached"], { boards: [] });
+    const first = boards.find((board) => board.room > 0 && board.wanted.length);
+    const top = first?.wanted[0];
+    const say = boards.map((board) => `${board.ventureName}: ${board.startedThisWeek} of ${board.perWeek} samples started this week, ${plural(board.wanted.length, "lead")} want one${board.making.length ? `, ${board.making.length} being made` : ""}.`).join(" ");
+    return guided(say, top ? [`Start the sample for ${top.companyName}`, "See the samples being made", "Open the Samples page in the app"] : ["See the samples being made", "Open the Samples page in the app", "Go back to today's overview"], {
+      boards: boards.map((board) => compact({
+        venture: board.ventureName, ventureId: board.ventureId, perWeek: board.perWeek, startedThisWeek: board.startedThisWeek, mayStartNow: board.room,
+        wanted: board.wanted.map((row: any, index: number) => compact({ leadId: row.leadId, company: clip(row.companyName, 160), contact: clip(row.contactName, 120) || undefined, country: row.country, reach: row.reach.join(", "), instagram: row.instagram, uploads: uploadsLine(row.uploads), newestVideo: row.uploads?.latest?.url, verdict: clip(row.verdict, 300) || undefined, thisWeek: index < board.room ? undefined : "after this week's number", url: leadUrl(ctx, row.leadId) })),
+        beingMade: board.making.map((row: any) => compact({ leadId: row.leadId, company: clip(row.companyName, 160), job: jobView(row.job, tz), url: leadUrl(ctx, row.leadId) })),
+        dropped: board.dropped.slice(0, 8).map((row: any) => compact({ company: clip(row.companyName, 160), reason: clip(row.job?.reason, 200), droppedAt: localTime(row.job?.droppedAt, tz) })),
+        notYet: compact({ uploadsNotReadYet: board.notYet.notChecked || undefined, notUploadingSteadily: board.notYet.notSteady || undefined, noWayToReachNow: board.notYet.noRoute || undefined }),
+      })),
+      url: `${base(ctx)}/samples`,
+    });
+  });
+
+  tool("start_sample", "sales:write", {
+    title: "Start a sample", annotations: writes(false),
+    description: "Start making the practice sample for a lead from the Samples board (wanted_samples), so no other chat makes it too. The video defaults to the creator's newest one; say the one you will cut from if it's another. It starts at the footage check. Refused when the lead has a sample, was dropped, is being made by another chat (taken over only after 8 hours without news), or the week's number of samples is used up. Then report each step with sample_progress, and attach_sample when the owner said Sendable, or drop_sample with the reason.",
+    inputSchema: z.object({
+      ...leadRef, sessionId: sessionField,
+      video: httpsUrl.optional().describe("The creator's video the sample will be cut from (their newest by default)"),
+      note: z.string().trim().max(300).optional().describe("One line: the clip and why it suits them"),
+      requestId: optionalRequestId,
+    }),
+  }, async ({ sessionId, video, note, requestId, leadId: givenId, company }) => {
+    await requireSession(ctx, sessionId, "work");
+    const picked = await pickLead({ leadId: givenId, company });
+    if ("answer" in picked) return picked.answer;
+    return maybeOnce("start_sample", requestId, { leadId: picked.id, video, note }, async () => {
+      const lead = await api<any>("POST", `/leads/${enc(picked.id)}/sample/start`, compact({ video, note }), "start a sample for this lead");
+      const name = String(lead.companyName ?? "the lead");
+      return guided(`Started the sample for ${name}: first the footage check${lead.sampleJob?.video ? ` of ${lead.sampleJob.video}` : ""}.`, ["Check the footage", "Look at the lead", "Open the Samples page in the app"],
+        compact({ leadId: lead.id, company: clip(lead.companyName, 160), sampleBeingMade: jobView(lead.sampleJob, SALES_ZONE), uploads: uploadsLine(lead.uploads), url: leadUrl(ctx, lead.id) }));
+    });
+  });
+
+  tool("sample_progress", "sales:write", {
+    title: "Sample progress", annotations: writes(true),
+    description: "Say where the sample being made for a lead is, so the Samples page shows it: the step (footage_check, footage_ok_wait when the footage waits for the owner's OK, building once he said OK, sendable_wait when the finished reel waits for his Sendable), a one-line note, or the video it is cut from. Record only what happened: the owner's OK or Sendable as he said it.",
+    inputSchema: z.object({
+      ...leadRef, sessionId: sessionField,
+      step: z.enum(["footage_check", "footage_ok_wait", "building", "sendable_wait"]).optional(),
+      note: z.string().trim().max(300).optional().describe("One line, e.g. the clip's times, or which gate it waits at (storyboard, 10-second test)"),
+      video: httpsUrl.optional(),
+    }),
+  }, async ({ sessionId, step, note, video, leadId: givenId, company }) => {
+    await requireSession(ctx, sessionId, "work");
+    if (!step && !note && !video) throw new ToolError("Say the step, a note or the video.");
+    const picked = await pickLead({ leadId: givenId, company });
+    if ("answer" in picked) return picked.answer;
+    const lead = await api<any>("POST", `/leads/${enc(picked.id)}/sample/progress`, compact({ step, note, video }), "update this lead's sample");
+    const job = lead.sampleJob;
+    return guided(`${String(lead.companyName ?? "The lead")}: ${STEP_WORDS[job?.step] ?? "updated"}.`, job?.step === "sendable_wait" ? ["Attach the sample when the owner says Sendable", "Look at the lead", "Open the Samples page in the app"] : ["Go on with the sample", "Look at the lead", "Open the Samples page in the app"],
+      compact({ leadId: lead.id, company: clip(lead.companyName, 160), sampleBeingMade: jobView(job, SALES_ZONE), url: leadUrl(ctx, lead.id) }));
+  });
+
+  tool("drop_sample", "sales:write", {
+    title: "Drop from samples", annotations: writes(true),
+    description: "Take a lead off the samples list, with the reason in one line: its footage isn't good enough (resolution, setup, no clip that stands alone), it already has an editor, or the owner said no. It stays a lead; no sample is made, so its first message never goes out where the venture waits for samples. A person can put it back in the app. Refused when the lead has a sample (a person removes it first).",
+    inputSchema: z.object({ ...leadRef, sessionId: sessionField, reason: z.string().trim().min(3).max(300), requestId: optionalRequestId }),
+  }, async ({ sessionId, reason, requestId, leadId: givenId, company }) => {
+    await requireSession(ctx, sessionId, "work");
+    const picked = await pickLead({ leadId: givenId, company });
+    if ("answer" in picked) return picked.answer;
+    return maybeOnce("drop_sample", requestId, { leadId: picked.id, reason }, async () => {
+      const lead = await api<any>("POST", `/leads/${enc(picked.id)}/sample/drop`, { reason }, "drop this lead from the samples list");
+      return guided(`Dropped ${String(lead.companyName ?? "the lead")} from the samples list: ${clip(reason, 200)}.`, ["Take the next lead that wants a sample", "Open the Samples page in the app", "Go back to today's overview"],
+        compact({ leadId: lead.id, company: clip(lead.companyName, 160), sampleBeingMade: jobView(lead.sampleJob, SALES_ZONE), url: leadUrl(ctx, lead.id) }));
+    });
+  });
+
   const newLead = z.object({
     companyName: z.string().trim().min(1).max(200), website: z.string().trim().max(500).optional().describe("The company's own website"),
     city: z.string().trim().max(120).optional(), region: z.string().trim().max(120).optional(), country: z.string().trim().max(80).optional(), category: z.string().trim().max(200).optional(),
@@ -945,9 +1097,31 @@ export function registerSalesTools(tool: Register, ctx: ToolContext, look: Look)
     contactRoutes: z.array(route).max(10).default([]).describe("Only routes the company publishes itself (its own site or an official listing): business emails, phones, WhatsApp numbers, contact forms, and the Instagram or LinkedIn profile the company links from its own pages. Each with sourceUrl, the page it is on: the app checks every email against that page. Never a profile found anywhere else."),
   });
   const baseName = (name: string) => name.toLowerCase().replace(/&/g, " and ").replace(/\b(pvt|private|ltd|limited|llp|inc|co|company|corp|the)\b\.?/g, " ").replace(/[^a-z0-9]+/g, " ").trim();
+  /** Path parts on a shared platform that name a section, not a profile: the profile is the next part ("linkedin.com/in/name"). */
+  const SECTION = new Set(["in", "company", "school", "showcase", "c", "user", "channel", "pages", "groups", "p", "reel", "reels", "tv", "stories", "explore", "watch", "shorts", "share", "posts", "status"]);
+  /** Sections whose next part is a post or a video, never a profile. */
+  const NOT_A_PROFILE = new Set(["p", "reel", "reels", "tv", "stories", "explore", "watch", "shorts", "share", "posts", "status"]);
   const domainOf = (site: unknown) => {
     if (typeof site !== "string" || !site.trim()) return undefined;
     try { return new URL(/^https?:\/\//i.test(site.trim()) ? site.trim() : `https://${site.trim()}`).hostname.replace(/^www\./, "").toLowerCase(); } catch { return undefined; }
+  };
+  /**
+   * What tells two leads' websites apart: the domain, except on a shared platform (YouTube, Instagram, Linktree…), where every creator has
+   * the same domain: there it is the channel ("youtube.com/@handle") or the first part of the path ("instagram.com/handle").
+   */
+  const siteKey = (site: unknown): string | undefined => {
+    const domain = domainOf(site);
+    if (!domain || !isSharedDomain(domain)) return domain;
+    const channel = youtubeChannelOf({ website: String(site) });
+    if (channel) return `youtube.com/${channelKey(channel)}`;
+    // A profile's own address ("instagram.com/handle", "linkedin.com/in/name"); a video, a post or a bare section is no one's identity, so
+    // the lead falls back to its name and city.
+    try {
+      const parts = new URL(/^https?:\/\//i.test(String(site).trim()) ? String(site).trim() : `https://${String(site).trim()}`).pathname.split("/").filter(Boolean).map((part) => part.toLowerCase());
+      if (domain === "youtube.com" || domain === "youtu.be" || !parts.length) return undefined;
+      if (SECTION.has(parts[0]!)) return parts[1] && !NOT_A_PROFILE.has(parts[0]!) ? `${domain}/${parts[0]}/${parts[1]}` : undefined;
+      return `${domain}/${parts[0]}`;
+    } catch { return undefined; }
   };
 
   tool("add_leads", "sales:write", {
@@ -973,7 +1147,7 @@ export function registerSalesTools(tool: Register, ctx: ToolContext, look: Look)
     const created: Row[] = []; const skipped: Row[] = []; const failed: Row[] = []; const flagged: Row[] = [];
     const seen = new Set<string>();
     for (const item of input.leads) {
-      const name = baseName(item.companyName); const domain = domainOf(item.website);
+      const name = baseName(item.companyName); const domain = siteKey(item.website);
       // Without a website, a company is its name in its city: "Sharma Traders" of Indore and of Raipur are two leads.
       const key = domain ?? [name.replaceAll(" ", "-"), cityKey(item.city).replaceAll(" ", "-")].filter(Boolean).join("@");
       if (!name || seen.has(key)) { skipped.push({ company: item.companyName, reason: "listed twice in this request" }); continue; }
@@ -981,7 +1155,7 @@ export function registerSalesTools(tool: Register, ctx: ToolContext, look: Look)
       try {
         // Already a lead in this venture, by website, or by name where the cities don't differ: skip it so nothing is added twice.
         const near = await api<{ items: any[] }>("GET", `/leads?${new URLSearchParams({ ventureId: input.ventureId, q: name.split(" ").slice(0, 2).join(" "), limit: "25" })}`);
-        const known = near.items.find((lead) => (domain && domainOf(lead.website) === domain) || (baseName(String(lead.companyName)) === name && sameCity(lead.city, item.city)));
+        const known = near.items.find((lead) => (domain && siteKey(lead.website) === domain) || (baseName(String(lead.companyName)) === name && sameCity(lead.city, item.city)));
         if (known) { skipped.push({ company: item.companyName, reason: `already a lead (${known.stage})`, leadId: known.id, url: leadUrl(ctx, known.id) }); continue; }
         const lead = await api<any>("POST", "/leads", {
           pipelineId: pipeline.id, companyName: item.companyName, contactName: item.contactName ?? "", source: item.source, observedSignal: item.observedSignal ?? "", stage: "identified", ownerId: ctx.userId,

@@ -60,6 +60,16 @@ export function leadBlock(lead: AppDocument): string {
   return dataBlock("lead", [
     `Company: ${clip(lead.companyName, 200)}`, `Website: ${clip(lead.website, 300)}`, `Contact person: ${clip(lead.contactName, 120) || "(none)"}`,
     `City: ${clip(lead.city, 120) || "(unknown)"}`, `Region: ${clip(lead.region, 120) || "(unknown)"}`, `Category: ${clip(lead.category, 200) || "(unknown)"}`,
-    `Stage: ${String(lead.stage ?? "")}`, `Contact routes: ${routes.join("; ") || "(none)"}`,
+    `Stage: ${String(lead.stage ?? "")}`, `Contact routes: ${routes.join("; ") || "(none)"}`, `Practice sample: ${sampleLine(lead)}`,
   ].join("\n"), 3_000);
+}
+
+/** The lead's practice sample in a line (docs/sales-samples.md): whether one exists, whether a person approved it, and what it was cut from. */
+export function sampleLine(lead: AppDocument): string {
+  const sample = lead.sample as { state?: unknown; video?: unknown; note?: unknown; check?: { state?: unknown } } | undefined;
+  if (!sample || typeof sample.state !== "string") return "(none attached)";
+  const state = sample.state === "to_approve" ? "attached, not yet approved by a person for sending" : sample.state === "approved" ? "finished and approved by a person for sending, with a view link that opens for anyone" : "finished, approved, and its link already sent to them";
+  const from = typeof sample.video === "string" && sample.video ? `; cut from ${clip(sample.video, 200)}` : "";
+  const note = typeof sample.note === "string" && sample.note ? `; note: ${clip(sample.note, 200)}` : "";
+  return `${state}${from}${note}`;
 }

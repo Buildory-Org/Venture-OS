@@ -429,7 +429,7 @@ test("no postal address: a US lead gets an Instagram or LinkedIn message to send
   const listed = expectStatus(await e.app("head", "GET", `/sales/hand-sends?ventureId=${v.ventureId}`), 200).data;
   assert.deepEqual(listed.items.map((item: { channel: string }) => item.channel).sort(), ["instagram", "linkedin"]);
   assert.equal(listed.items.find((item: { channel: string }) => item.channel === "instagram").lead.country, "USA");
-  assert.deepEqual(listed.ventures, [{ ventureId: v.ventureId, postalAddress: "", leadsCountry: "", channels: [{ channel: "instagram", allowed: true, used: 0, cap: 20 }, { channel: "linkedin", allowed: true, used: 0, cap: 15 }] }]);
+  assert.deepEqual(listed.ventures, [{ ventureId: v.ventureId, postalAddress: "", leadsCountry: "", samplesRequired: false, channels: [{ channel: "instagram", allowed: true, used: 0, cap: 20 }, { channel: "linkedin", allowed: true, used: 0, cap: 15 }] }]);
   assert.deepEqual(expectStatus(await e.app("contrib", "GET", `/sales/hand-sends?ventureId=${v.ventureId}`), 200).data.items, [], "only leads the person may send for");
   // Sent from the phone and marked sent: off the list, counted, the lead contacted.
   expectStatus(await e.app("head", "POST", `/sales/drafts/${insta._id}/sent`, { sentVia: "manual", requestId: "req-hand-0001", expectedUpdatedAt: listed.items.find((item: { channel: string }) => item.channel === "instagram").updatedAt }), 201);
@@ -505,6 +505,67 @@ test("a venture that says its leads are in India: a lead with no country gets it
   assert.equal((await db.collection("sales_drafts").findOne({ leadId: id }))!.channel, "email");
   assert.equal(await db.collection("sales_drafts").findOne({ leadId: usId }), null);
   assert.equal(expectStatus(await e.app("head", "GET", `/sales/settings?ventureId=${v.ventureId}`), 200).data.leadsCountry, "India");
+});
+
+const SAMPLE_LINK = "https://drive.google.com/file/d/1QVTHBZ_ZiFXv2cW97oFlxDXmkgveruTw/view";
+const sampleOf = (state: string) => ({ link: SAMPLE_LINK, video: "https://www.youtube.com/watch?v=AAAAAAAAAAA", version: 1, note: "cut from the 'terms' moment", state, check: { state: "opens", at: new Date() }, attachedAt: new Date(), attachedBy: "user-head", attachedVia: "claude", ...(state !== "to_approve" ? { approvedAt: new Date(), approvedBy: "user-head" } : {}) });
+
+test("first messages wait for an approved sample: none for a lead without one or with one still to approve, written once a person approved it", skip, async () => {
+  const e = await getEnv();
+  const db = e.database.db;
+  const v = await venture(e, { judge: false, review: false, replies: false });
+  await db.collection("sales_settings").updateOne({ _id: v.ventureId }, { $set: { samplesRequired: true } });
+  const recommended = async (host: string, extra: Record<string, unknown> = {}) => {
+    const id = await addLead(e, v.pipelineId, host);
+    await db.collection("opportunities").updateOne({ _id: id }, { $set: { stage: "approved_for_contact", needsYou: false, verdict: { verdictId: `v-${host}`, decision: "recommend", confidence: "high", summary: "s", signal: "Dealers wanted", overridden: false, via: "claude", by: "user-head", at: new Date() }, ...extra } });
+    return id;
+  };
+  const none = await recommended("nosample.example");
+  const waiting = await recommended("waitingsample.example", { sample: sampleOf("to_approve") });
+  const approved = await recommended("approvedsample.example", { sample: sampleOf("approved") });
+  const { model, asked } = fakeModel({ "sales.autopilot.first_touch": () => EMAIL });
+  const { autopilot } = runner(e, model, fakeReader({}).reader);
+  await autopilot.runOnce(v.ventureId);
+  assert.equal(asked.length, 1, "only the lead with an approved sample is written to");
+  assert.ok(await db.collection("sales_drafts").findOne({ leadId: approved, purpose: "first_touch" }));
+  assert.equal(await db.collection("sales_drafts").countDocuments({ leadId: { $in: [none, waiting] } }), 0);
+  // The writer is told about the sample (what it was cut from), never handed its link for a first message.
+  assert.match(asked[0]!.user, /Practice sample: finished and approved by a person for sending/);
+  assert.match(asked[0]!.user, /cut from the 'terms' moment/);
+  assert.ok(!asked[0]!.user.includes(SAMPLE_LINK));
+});
+
+test("a reply to a lead with an approved sample may carry its link, and only its link; without an approved sample no link goes in", skip, async () => {
+  const e = await getEnv();
+  const db = e.database.db;
+  const v = await venture(e, { judge: false, write: false, review: false });
+  const sampled = await addLead(e, v.pipelineId, "sampled.example");
+  const unsampled = await addLead(e, v.pipelineId, "unsampled.example");
+  const other = await addLead(e, v.pipelineId, "otherlink.example");
+  await db.collection("opportunities").updateMany({ _id: { $in: [sampled, other] } }, { $set: { sample: sampleOf("approved") } });
+  await db.collection("opportunities").updateOne({ _id: unsampled }, { $set: { sample: sampleOf("to_approve") } });
+  const inbound = async (leadId: string, body: string) => String(expectStatus(await e.app("head", "POST", `/sales/leads/${leadId}/activities`, { kind: "email", direction: "in", body }), 201).data.activity.id);
+  await inbound(sampled, "Yes please, send it over.");
+  await inbound(unsampled, "Sure, send the reel.");
+  await inbound(other, "Go on then, send it.");
+  const answer = (body: string) => ({ replyType: "interested", reason: "said yes", subject: "Re: your reel", body });
+  const { model, asked } = fakeModel({
+    "sales.autopilot.reply": (question) => question.user.includes("send it over") || question.user.includes("send the reel") ? answer(`Here it is:\n${SAMPLE_LINK}\n\nWould a short call help after you watch it?`)
+      : answer("Here it is: https://drive.google.com/file/d/1OTHERFILE_xxxxxxxxxxxxxxxxxx/view Would a call help?"),
+  });
+  const { autopilot } = runner(e, model, fakeReader({}).reader);
+  await autopilot.runOnce(v.ventureId);
+  const reply = (await db.collection("sales_drafts").findOne({ leadId: sampled, purpose: "reply" }))!;
+  assert.ok(String(reply.body).includes(SAMPLE_LINK), "the approved sample's link is kept");
+  assert.equal(await db.collection("sales_drafts").countDocuments({ leadId: unsampled }), 0, "a sample still to approve is no link to send");
+  assert.equal(await db.collection("sales_drafts").countDocuments({ leadId: other }), 0, "another Drive file is refused");
+  const sampledPrompt = asked.find((question) => question.user.includes("send it over"))!;
+  assert.ok(sampledPrompt.system.includes(SAMPLE_LINK), "the writer is given the one link it may use");
+  assert.ok(!asked.find((question) => question.user.includes("send the reel"))!.system.includes(SAMPLE_LINK));
+  // The review step keeps the same rule: the reply's link passes, the same link in a first message doesn't.
+  const lead = (await db.collection("opportunities").findOne({ _id: sampled }))!;
+  assert.deepEqual(draftProblems(reply, lead), []);
+  assert.equal(draftProblems({ ...reply, purpose: "first_touch" }, lead).length, 1);
 });
 
 test("no starvation by channel: leads no channel can reach step aside for a day, so a reachable lead behind 20 of them is written", skip, async () => {

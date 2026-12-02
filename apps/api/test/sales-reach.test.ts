@@ -13,6 +13,7 @@ import { createSendQueue, enqueueDraft } from "../src/sales/channels/send-queue.
 import type { SalesCtx } from "../src/sales/ctx.js";
 import { createReader, nodeFetch, type Reader } from "../src/sales/finder/fetch.js";
 import { checkLead, dueFilter, pageHasAddress, pageText, saveCheck, stampRoutes, unprovenReason } from "../src/sales/reach/address-check.js";
+import { videosPage } from "./youtube-fixtures.js";
 import { YOUTUBE_PAGE_BYTES, scanAndSave, scanDueFilter, youtubeAbout, youtubeChannelOf, youtubeVideoDescription, youtubeVideoOf } from "../src/sales/reach/scan.js";
 import { contactRoutes, socialProfile } from "../src/sales/finder/extract.js";
 import { parseHtml } from "../src/sales/finder/html.js";
@@ -425,6 +426,8 @@ test("the scan reads a creator's About page, video and own site, keeps every way
       "https://www.youtube.com/watch?v=AAAAAAAAAAA": `{"shortDescription":"New video every week."}`,
       "https://coachco.example/": `<p>Write to <a href="mailto:hello@coachco.example">hello@coachco.example</a></p><a href="https://www.instagram.com/coach_jo/">IG</a>`,
       "https://www.youtube.com/@quietchannel/about": aboutPage("Just videos.", []),
+      "https://www.youtube.com/@quietchannel/videos": `<html><script>var ytInitialData = {"contents":[]};</script></html>`,
+      "https://www.youtube.com/@coach_jo/videos": videosPage([["NEWNEWNEW01", "How I price a listing", "3 days ago", "14:05"], ["OLDEROLDER2", "Q&A", "2 weeks ago", "41:10"], ["OLDESTOLDE3", "Market recap", "2 months ago", "9:59"]]),
     });
     for (const id of ["lead-jo", "lead-quiet"]) await scanAndSave(database, reader, (await db.collection("opportunities").findOne({ _id: id }))!, now, new AbortController().signal);
     assert.ok(!asked.some((url) => url.includes("calendly")), "a booking page is a platform, not their site");
@@ -437,11 +440,14 @@ test("the scan reads a creator's About page, video and own site, keeps every way
       ["email", "hello@coachco.example", "https://coachco.example/", "seen"],
     ]);
     assert.equal(jo.website, "https://www.youtube.com/@coach_jo", "a website already there is never overwritten");
-    assert.deepEqual(jo.reachScan, { at: now, read: 3, wanted: 3, added: 3, tries: 1, v: 2 });
+    assert.deepEqual(jo.reachScan, { at: now, read: 4, wanted: 4, added: 3, tries: 1, v: 3, videos: "read" });
+    // The Videos tab: 2 of the 3 videos it lists went up in the last 30 days; the newest is kept for the sample.
+    assert.deepEqual(jo.uploads, { last30Days: 2, seen: 3, channel: "https://www.youtube.com/@coach_jo", latest: { url: "https://www.youtube.com/watch?v=NEWNEWNEW01", title: "How I price a listing", ago: "3 days ago", length: "14:05" }, at: now });
     const note = (await db.collection("sales_activities").findOne({ leadId: "lead-jo", kind: "note" }))!;
     assert.match(String(note.body), /^Found by the ways-to-reach scan on the lead's own pages\.\nAdded 3 contact routes: instagram https:\/\/www\.instagram\.com\/coach_jo\/, linkedin https:\/\/www\.linkedin\.com\/in\/jo-coach\/, email hello@coachco\.example/);
     const quiet = (await db.collection("opportunities").findOne({ _id: "lead-quiet" }))!;
-    assert.deepEqual([quiet.contactRoutes, quiet.reachScan.added, quiet.reachScan.read], [[], 0, 1], "nothing found (its video couldn't be read): still marked scanned");
+    assert.deepEqual([quiet.contactRoutes, quiet.reachScan.added, quiet.reachScan.read], [[], 0, 2], "nothing found (its video couldn't be read): still marked scanned");
+    assert.deepEqual([quiet.uploads.last30Days, quiet.uploads.seen, quiet.reachScan.videos], [0, 0, "empty"], "a Videos tab that lists no video is zero uploads");
     // Only the lead's own channel is read. A guest on someone else's show: the video belongs to another channel, so neither its description
     // (the host's email) nor any About page is read. A creator named by their signal: their video's owner matches, so both are.
     await lead("lead-guest", { source: "https://www.youtube.com/watch?v=CCCCCCCCCCC", observedSignal: "Channel: https://www.youtube.com/@guest_amy. Talks money." });
@@ -451,6 +457,7 @@ test("the scan reads a creator's About page, video and own site, keeps every way
       "https://www.youtube.com/watch?v=CCCCCCCCCCC": `{"ownerProfileUrl":"http://www.youtube.com/@bigpodcast","shortDescription":"Booking: host@bigpodcast.example"}`,
       "https://www.youtube.com/watch?v=DDDDDDDDDDD": `{"ownerProfileUrl":"http://www.youtube.com/@owlshow","shortDescription":"Email vince\\u0040owlshow.example for help."}`,
       "https://www.youtube.com/@owlshow/about": aboutPage("Mortgages, plainly.", [["Instagram", "instagram.com/owlshow"]]),
+      "https://www.youtube.com/@owlshow/videos": videosPage([["OWLOWLOWL01", "Rates this week", "1 day ago", "12:00"]]),
     });
     for (const id of ["lead-guest", "lead-owl", "lead-walled"]) await scanAndSave(database, second.reader, (await db.collection("opportunities").findOne({ _id: id }))!, now, new AbortController().signal);
     const routesOf = async (id: string) => ((await db.collection("opportunities").findOne({ _id: id }))!.contactRoutes as { kind: string; value: string }[]).map((route) => `${route.kind} ${route.value}`);
@@ -459,7 +466,8 @@ test("the scan reads a creator's About page, video and own site, keeps every way
     assert.deepEqual(await routesOf("lead-owl"), ["email vince@owlshow.example", "instagram https://www.instagram.com/owlshow/"]);
     // Nothing could be read (its About page refused): tried again a day later, three times at most.
     const walled = (await db.collection("opportunities").findOne({ _id: "lead-walled" }))!;
-    assert.deepEqual(walled.reachScan, { at: now, read: 0, wanted: 1, added: 0, tries: 1, v: 2 });
+    // Its Videos tab couldn't be read either: tried again a day later too (three times at most).
+    assert.deepEqual(walled.reachScan, { at: now, read: 0, wanted: 2, added: 0, tries: 1, v: 3, videos: "failed", videoTries: 1 });
     const scanDue = async (at: Date) => (await db.collection("opportunities").find(scanDueFilter(at), { projection: { _id: 1 } }).toArray()).map((row) => String(row._id)).filter((id) => id.startsWith("lead-"));
     assert.deepEqual(await scanDue(new Date(now.getTime() + 25 * 3_600_000)), ["lead-walled"]);
     // Scanned leads aren't due again; the closed one never was.
@@ -472,13 +480,34 @@ test("the scan reads a creator's About page, video and own site, keeps every way
     await lead("lead-old-yt", { source: "https://www.youtube.com/watch?v=EEEEEEEEEEE", observedSignal: "Channel: https://www.youtube.com/@oldchannel.", reachScan: { at: before, read: 0, wanted: 1, added: 0, tries: 3 } });
     await lead("lead-old-site", { website: "https://oldsite.example", reachScan: { at: before, read: 2, wanted: 1, added: 0, tries: 1 } });
     assert.deepEqual(await scanDue(now), ["lead-old-yt"]);
-    const third = standInReader({ "https://www.youtube.com/watch?v=EEEEEEEEEEE": `{"ownerProfileUrl":"http://www.youtube.com/@oldchannel","shortDescription":"Follow https://www.instagram.com/oldchannel_ig/ for clips."}` });
+    const third = standInReader({ "https://www.youtube.com/watch?v=EEEEEEEEEEE": `{"ownerProfileUrl":"http://www.youtube.com/@oldchannel","shortDescription":"Follow https://www.instagram.com/oldchannel_ig/ for clips."}`, "https://www.youtube.com/@oldchannel/videos": videosPage([["OLDCHANNEL1", "Clips", "3 weeks ago", "20:00"]]) });
     await scanAndSave(database, third.reader, (await db.collection("opportunities").findOne({ _id: "lead-old-yt" }))!, now, new AbortController().signal);
     const oldYt = (await db.collection("opportunities").findOne({ _id: "lead-old-yt" }))!;
     assert.deepEqual(await routesOf("lead-old-yt"), ["instagram https://www.instagram.com/oldchannel_ig/"]);
-    assert.deepEqual([oldYt.reachScan.tries, oldYt.reachScan.v], [1, 2]);
+    assert.deepEqual([oldYt.reachScan.tries, oldYt.reachScan.v], [1, 3]);
     assert.deepEqual(await scanDue(now), [], "scanned by this version: not due again");
+    // A creator's uploads are read again after 14 days while it has no sample (not within a day of its last scan).
+    const later = new Date(now.getTime() + 15 * 24 * 3_600_000);
+    assert.deepEqual((await scanDue(later)).sort(), ["lead-jo", "lead-old-yt", "lead-owl", "lead-quiet", "lead-walled"], "the creators' uploads are old; the walled channel's retry is due");
+    await db.collection("opportunities").updateOne({ _id: "lead-jo" }, { $set: { sample: { link: "https://drive.google.com/file/d/1QVTHBZ_ZiFXv2cW97oFlxDXmkgveruTw/view" } } });
+    await db.collection("opportunities").updateOne({ _id: "lead-owl" }, { $set: { "reachScan.videos": "failed", "reachScan.videoTries": 3 } });
+    assert.deepEqual((await scanDue(later)).sort(), ["lead-old-yt", "lead-quiet", "lead-walled"], "a lead with a sample needs no fresh look; nor one whose Videos tab failed three times");
   }, "reach_scan");
+});
+
+test("a lead outside India keeps no phone read from page text (it would be taken as Indian), only the WhatsApp link that names its country", { skip }, async () => {
+  await withSalesApp(async ({ db, database }) => {
+    const now = new Date();
+    const page = `<p>Call us: 98765 43210</p><a href="https://wa.me/61438247898">WhatsApp</a><a href="https://www.instagram.com/podium.pm/">IG</a>`;
+    for (const [id, country] of [["lead-au", "Australia"], ["lead-in", "India"]] as const) {
+      await db.collection("opportunities").insertOne({ _id: id, workspaceId: "workspace-a", ventureId: "venture-a", pipelineId: "pipeline-a", companyName: `Lead ${id}`, contactName: "", ownerId: "user-member", stage: "identified", country, website: `https://${id}.example`, contactRoutes: [], tags: [], deletedAt: null, createdAt: now, updatedAt: now });
+      const { reader } = standInReader({ [`https://${id}.example/`]: page });
+      await scanAndSave(database, reader, (await db.collection("opportunities").findOne({ _id: id }))!, now, new AbortController().signal);
+    }
+    const kinds = async (id: string) => ((await db.collection("opportunities").findOne({ _id: id }))!.contactRoutes as { kind: string }[]).map((route) => route.kind).sort();
+    assert.deepEqual(await kinds("lead-au"), ["instagram", "whatsapp"]);
+    assert.deepEqual(await kinds("lead-in"), ["instagram", "phone", "whatsapp"]);
+  }, "reach_phone");
 });
 
 test("review fixes: a later \"no\" is a person's to read, an unsubscribe from a shared address is still honoured, and a queued email waits (not dropped) while the address is missing", { skip }, async () => {

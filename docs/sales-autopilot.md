@@ -12,10 +12,12 @@ steps Claude does onto the server, so a person's part shrinks to one: read the c
 2. **Judges** each new lead against its offer's approved packet, quoting the company's own pages.
 3. **Writes** the first message for each recommended lead (an email, or an Instagram or LinkedIn message a person sends by hand when
    email can't reach the lead: `docs/sales-channels.md` §3f), and later the one follow-up on the same channel (or, with the venture's "Email first, then Instagram" switch on, an Instagram message
-   after a first email that got no answer).
+   after a first email that got no answer). With the venture's "First messages wait for an approved sample" setting on, it writes a
+   first message only for a lead whose practice sample a person approved (`docs/sales-samples.md`).
 4. **Reviews** every draft waiting for review in a separate call (drafts written in a Claude chat too).
 5. **Sends** approved emails through the approver's mailbox, spaced, inside the daily caps (the send queue).
-6. **Sorts replies** and drafts an answer for a person to send.
+6. **Sorts replies** and drafts an answer for a person to send. For a lead with an approved sample, a warm answer may carry its Drive
+   link (the only link a message may carry besides the wa.me line).
 
 Contracts: `packages/contracts/src/sales-autopilot.ts`. Web client: `apps/web/src/lib/sales-autopilot-api.ts`.
 Server: `apps/api/src/sales/autopilot/*`, `apps/api/src/sales/channels/send-queue.ts`, `apps/api/src/routes/sales-autopilot.ts`.

@@ -1,7 +1,7 @@
 import { z } from "zod";
 import { idSchema, isoDateSchema, timezoneSchema } from "./common.js";
 import { deliverySchema, whatsappTemplateRefSchema } from "./sales-channels.js";
-import { autopilotItemSchema, autopilotSettingsSchema, draftSendQueueSchema } from "./sales-autopilot.js";
+import { autopilotItemSchema, autopilotSettingsSchema, draftAutoSendSchema, draftSendQueueSchema } from "./sales-autopilot.js";
 
 // Sales (Dealflow). One lead record ("opportunity") moves through the founders' SLS-01 stages; see docs/sales-dealflow.md.
 
@@ -360,6 +360,8 @@ export const draftSchema = z.object({
   opens: z.object({ first: isoDateSchema, last: isoDateSchema, count: z.number().int().positive() }).optional(),
   /** Waiting in the send queue (docs/sales-autopilot.md): the app sends it through `by`'s mailbox at or after `notBefore`. Only a ready draft has one. */
   sendQueue: draftSendQueueSchema.optional(),
+  /** A reply the app may send by itself: the practice sample's link to a creator who said yes (set by the server only; `sentAt` once it went). */
+  autoSend: draftAutoSendSchema.optional().catch(undefined),
   /** The autopilot's tries on this draft (its review, its rewrite); a value it can't read never breaks a list. */
   autopilot: autopilotItemSchema.optional().catch(undefined),
   /** A discarded draft: when, by whom (absent when a rule discarded it) and why, in plain words. */

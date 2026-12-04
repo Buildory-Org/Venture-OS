@@ -3,7 +3,7 @@ import { randomUUID } from "node:crypto";
 import { once } from "node:events";
 import { createServer, type Server } from "node:http";
 import test, { after } from "node:test";
-import { autopilotItemSchema, autopilotStatusSchema, offerPacketSchema } from "@venture-studio/contracts";
+import { autopilotItemSchema, autopilotStatusSchema, offerPacketSchema, sampleYesOn } from "@venture-studio/contracts";
 import { createApp } from "../src/app.js";
 import { createAuth } from "../src/auth.js";
 import { loadConfig, type AppConfig } from "../src/config.js";
@@ -19,10 +19,13 @@ import { DATA_RULE, dataBlock } from "../src/sales/autopilot/prompt.js";
 import { autopilotEnabled, createAutopilot } from "../src/sales/autopilot/runner.js";
 import { buildStatus } from "../src/sales/autopilot/status.js";
 import { checkMessage, hasRouteFor } from "../src/sales/autopilot/write.js";
-import { useProviderForTests } from "../src/sales/channels/provider.js";
+import { checkReply, type ReplyAnswer } from "../src/sales/autopilot/replies.js";
+import { sampleYesDelayMs } from "../src/sales/autopilot/sample-yes.js";
+import { useProviderForTests, type SendRequest } from "../src/sales/channels/provider.js";
+import { createSendQueue, enqueueDraft } from "../src/sales/channels/send-queue.js";
 import { localDay } from "../src/sales/workdays.js";
-import { draftProblems } from "../src/sales/autopilot/review.js";
-import { linkProblem } from "../src/sales/message-rules.js";
+import { draftProblems, isAutopilotReview } from "../src/sales/autopilot/review.js";
+import { linkProblem, onlySampleLinkProblem } from "../src/sales/message-rules.js";
 import { startNext } from "../src/mcp/sales-guided.js";
 
 // The sales autopilot (src/sales/autopilot, docs/sales-autopilot.md): whole passes through the real lead and draft rules on a throwaway
@@ -566,6 +569,289 @@ test("a reply to a lead with an approved sample may carry its link, and only its
   const lead = (await db.collection("opportunities").findOne({ _id: sampled }))!;
   assert.deepEqual(draftProblems(reply, lead), []);
   assert.equal(draftProblems({ ...reply, purpose: "first_touch" }, lead).length, 1);
+});
+
+// ---- The one answer the app sends by itself: a creator's clear yes to their practice sample (docs/sales-autopilot.md rule 10) ------------
+
+const YES_BODY = `Thank you, here it is:\n${SAMPLE_LINK}\nIf you like it, I can cut one from your next video too.`;
+const yesAnswer = (extra: Record<string, unknown> = {}) => ({ replyType: "interested", reason: "said yes to the reel", subject: "Re: Your reel", body: YES_BODY, sampleYes: true, ...extra }) as ReplyAnswer;
+/** The head's mailbox for the venture (a stand-in provider answers for it in the tests that send: nothing really goes). */
+const headMailbox = async (e: Env, ventureId: string) => String(expectStatus(await e.app("head", "POST", "/sales/channels", { kind: "email", label: "Head mail", ventureIds: [ventureId], defaultFor: [ventureId], settings: { address: `head-${ventureId}@acme.example`, senderName: "Head", username: `head-${ventureId}@acme.example`, smtp: { host: "smtp.gmail.com", port: 465, security: "ssl" }, imap: { host: "imap.gmail.com", port: 993, security: "ssl" } }, secrets: { password: "not-a-real-password-123" } }), 201).data.id);
+/** A stand-in mail provider that records each send and says it went. */
+function fakeMail() {
+  const sends: SendRequest[] = [];
+  const restore = useProviderForTests({ kind: "email", test: async () => ({ ok: true, message: "Connected", checks: [] }), send: async (request) => { sends.push(request); return { state: "sent", externalId: `<${request.idempotencyKey}@acme.example>`, to: request.to }; } });
+  return { sends, restore };
+}
+
+test("the answer to a yes to the sample: the server's own link check, which answers count, and the delay", () => {
+  assert.equal(onlySampleLinkProblem(YES_BODY, SAMPLE_LINK), undefined);
+  assert.equal(onlySampleLinkProblem("Here: https://drive.google.com/open?id=1QVTHBZ_ZiFXv2cW97oFlxDXmkgveruTw", SAMPLE_LINK), undefined, "the same file's other share form");
+  assert.match(onlySampleLinkProblem("Here it is, enjoy!", SAMPLE_LINK)!, /doesn't carry/);
+  assert.match(onlySampleLinkProblem(`${YES_BODY}\n${SAMPLE_LINK}`, SAMPLE_LINK)!, /more than once/);
+  assert.match(onlySampleLinkProblem(`${YES_BODY}\nMore of our work: acme.com/work`, SAMPLE_LINK)!, /other than/);
+  assert.match(onlySampleLinkProblem(`${YES_BODY}\nwa.me/919800000000`, SAMPLE_LINK)!, /other than/, "not even a wa.me line");
+  assert.match(onlySampleLinkProblem(`${YES_BODY}\nhttps://drive.google.com/file/d/1OTHERFILE_xxxxxxxxxxxxxxxxxx/view`, SAMPLE_LINK)!, /other than/);
+  const lead = { _id: "lead", sample: sampleOf("approved") };
+  const on = { sampleOnYes: true };
+  assert.equal(checkReply(yesAnswer(), "email", lead, on).sampleYes, true);
+  assert.equal(checkReply(yesAnswer(), "email", lead).sampleYes, undefined, "the switch off: an ordinary answer for a person");
+  assert.equal(checkReply(yesAnswer({ sampleYes: false }), "email", lead, on).sampleYes, undefined);
+  assert.equal(checkReply(yesAnswer({ replyType: "price_first" }), "email", lead, on).sampleYes, undefined, "only a yes type");
+  assert.equal(checkReply(yesAnswer({ body: "Here it is, enjoy! Can we talk on Friday?" }), "email", lead, on).sampleYes, undefined, "without the link it is a person's to send");
+  assert.ok(checkReply(yesAnswer({ body: `${YES_BODY}\nhttps://acme.example/more` }), "email", lead, on).problem, "another link: no draft at all");
+  assert.equal(checkReply(yesAnswer(), "email", { ...lead, sample: sampleOf("shared") }, on).sampleYes, undefined, "its link was already sent");
+  assert.ok(checkReply(yesAnswer(), "email", { ...lead, sample: sampleOf("to_approve") }, on).problem, "a sample still to approve is no link to send");
+  // Instagram: the autopilot writes only this answer there, with no subject.
+  const insta = checkReply(yesAnswer(), "instagram", lead, on);
+  assert.deepEqual([insta.sampleYes, insta.draft?.channel, insta.draft?.subject, insta.draft?.body], [true, "instagram", undefined, YES_BODY]);
+  assert.equal(checkReply(yesAnswer({ sampleYes: false }), "instagram", lead, on).draft, undefined);
+  assert.equal(checkReply(yesAnswer(), "instagram", lead).draft, undefined);
+  assert.ok(checkReply(yesAnswer({ body: "Here it is, enjoy!" }), "instagram", lead, on).problem);
+  for (let index = 0; index < 200; index++) { const delay = sampleYesDelayMs(); assert.ok(delay >= 2 * 60_000 && delay < 6 * 60_000, String(delay)); }
+  // The switch works only with the autopilot, its reply step and its separate check on.
+  const all = { enabled: true, replies: true, review: true, sampleOnYes: true };
+  assert.equal(sampleYesOn(all), true);
+  for (const off of ["enabled", "replies", "review", "sampleOnYes"] as const) assert.equal(sampleYesOn({ ...all, [off]: false }), false, off);
+  // Only the autopilot's own reviewer's pass counts.
+  assert.equal(isAutopilotReview({ via: "claude", sessionId: "auto-r:1234" }), true);
+  for (const review of [{ via: "app", sessionId: "auto-r:1234" }, { via: "claude", sessionId: "ses_abcdefgh" }, { via: "claude" }, undefined]) assert.equal(isAutopilotReview(review), false, JSON.stringify(review));
+});
+
+test("a creator's clear yes to the practice sample: answered, reviewed, queued 2 to 6 minutes later and sent in the same thread; the sample is shared and the person told", skip, async () => {
+  const e = await getEnv();
+  const db = e.database.db;
+  // This file shares one app, and its writes (all as "head") share one rate-limit window: these flows add many, so the count starts fresh.
+  await db.collection("api_rate_limits").deleteMany({});
+  const mail = fakeMail();
+  try {
+    const v = await venture(e, { judge: false, write: false, followUps: false, sampleOnYes: true });
+    const box = await headMailbox(e, v.ventureId);
+    const leadId = await addLead(e, v.pipelineId, "yescreator.example");
+    await db.collection("opportunities").updateOne({ _id: leadId }, { $set: { sample: sampleOf("approved") } });
+    const activityId = String(expectStatus(await e.app("head", "POST", `/sales/leads/${leadId}/activities`, { kind: "email", direction: "in", body: "Yes please, send it over!" }), 201).data.activity.id);
+    // It came in to the head's mailbox, in a thread, as the mailbox sync files it.
+    await db.collection("sales_activities").updateOne({ _id: activityId }, { $set: { message: { accountId: box, externalId: "<yes-1@yescreator.example>", threadKey: "<thread-1@yescreator.example>", subject: "Your reel", from: "sales@yescreator.example" } } });
+    const { model, asked } = fakeModel({ "sales.autopilot.reply": () => yesAnswer(), "sales.autopilot.review": () => PASS });
+    const started = Date.now();
+    await runner(e, model, fakeReader({}).reader, { enqueue: enqueueDraft }).autopilot.runOnce(v.ventureId);
+    assert.deepEqual(asked.map((item) => item.event), ["sales.autopilot.reply", "sales.autopilot.review"]);
+    assert.match(asked[0]!.system, /Set sampleYes true only when their whole message says yes/);
+    assert.ok(asked[0]!.system.includes(SAMPLE_LINK));
+    assert.match(asked[1]!.system, /goes out by itself, without a person reading it/);
+    const draft = (await db.collection("sales_drafts").findOne({ leadId, purpose: "reply" }))!;
+    assert.deepEqual([draft.status, draft.channel, draft.inReplyTo, draft.autoSend?.kind, draft.autoSend?.activityId, draft.autoSend?.sessionId], ["ready", "email", activityId, "sample_yes", activityId, draft.authorSessionId]);
+    // Queued in the same pass, as the person it works as, 2 to 6 minutes later.
+    const entry = draft.sendQueue;
+    assert.deepEqual([entry?.by, entry?.auto, entry?.kind], ["user-head", true, "sample_yes"]);
+    const wait = entry.notBefore.getTime() - entry.at.getTime();
+    assert.ok(wait >= 2 * 60_000 && wait < 6 * 60_000, String(wait));
+    assert.ok(entry.at.getTime() >= started - 1_000);
+    assert.equal((await day(e, v.ventureId)).queued, 1);
+    // The send queue sends it then: from the mailbox they wrote to, in their thread.
+    const queue = createSendQueue({ database: e.database, env: e.config, now: () => new Date(entry.notBefore.getTime() - 1_000), log: () => undefined });
+    assert.equal(await queue.runOnce(), 0, "not before its time");
+    const later = createSendQueue({ database: e.database, env: e.config, now: () => new Date(entry.notBefore.getTime() + 1_000), log: () => undefined });
+    assert.equal(await later.runOnce(), 1);
+    assert.equal(mail.sends.length, 1);
+    const sent = mail.sends[0]!;
+    assert.deepEqual([sent.to, String(sent.account._id), sent.inReplyTo?.externalId, sent.inReplyTo?.threadKey, sent.subject], ["sales@yescreator.example", box, "<yes-1@yescreator.example>", "<thread-1@yescreator.example>", "Re: Your reel"]);
+    assert.equal(sent.body.split(SAMPLE_LINK).length, 2, "the link once");
+    const after = (await db.collection("sales_drafts").findOne({ _id: draft._id }))!;
+    assert.deepEqual([after.status, after.sentBy, after.sentVia, after.sendQueue], ["sent", "user-head", "smtp", undefined]);
+    assert.ok(after.autoSend.sentAt instanceof Date);
+    assert.equal((await db.collection("opportunities").findOne({ _id: leadId }))!.sample.state, "shared");
+    const notice = (await db.collection("notification_outbox").findOne({ idempotencyKey: `draft:${String(draft._id)}:sample_yes_sent` }))!;
+    assert.deepEqual([notice.userId, notice.type, notice.title, notice.resourceType, notice.resourceId], ["user-head", "sales_reply", "Sent the sample link to Company yescreator.example (they said yes)", "opportunity", leadId]);
+    assert.ok(await db.collection("audit_events").findOne({ action: "sales.draft.auto_reply_sent", objectId: String(draft._id), actorId: "user-head" }));
+    // Never twice.
+    assert.equal(await later.runOnce(), 0);
+    assert.equal(mail.sends.length, 1);
+  } finally { mail.restore(); }
+});
+
+test("only a clear yes, only with the switch on: a question, a price or a call, another link, no link, a sample not approved or already sent, or a failed review all wait for a person", skip, async () => {
+  const e = await getEnv();
+  const db = e.database.db;
+  // This file shares one app, and its writes (all as "head") share one rate-limit window: these flows add many, so the count starts fresh.
+  await db.collection("api_rate_limits").deleteMany({});
+  const v = await venture(e, { judge: false, write: false, followUps: false, sampleOnYes: true });
+  const lead = async (host: string, sample: string, says: string) => {
+    const leadId = await addLead(e, v.pipelineId, host);
+    await db.collection("opportunities").updateOne({ _id: leadId }, { $set: { sample: sampleOf(sample) } });
+    const activityId = String(expectStatus(await e.app("head", "POST", `/sales/leads/${leadId}/activities`, { kind: "email", direction: "in", body: says }), 201).data.activity.id);
+    // It came in on a connected mailbox, as the mailbox sync files it (the answer goes back from there, to that address).
+    await db.collection("sales_activities").updateOne({ _id: activityId }, { $set: { message: { accountId: "box-clear", externalId: `<yes@${host}>`, threadKey: `<yes@${host}>`, from: `sales@${host}` } } });
+    return leadId;
+  };
+  const clear = await lead("clear.example", "approved", "Yes, send it over");
+  const price = await lead("price.example", "approved", "Yes, send it. And how much do you charge?");
+  const call = await lead("call.example", "approved", "Sure, send it, and can we hop on a call Friday?");
+  const otherLink = await lead("otherlink2.example", "approved", "Yes send the reel please");
+  const noLink = await lead("nolink.example", "approved", "Yes please send");
+  const notApproved = await lead("notapproved.example", "to_approve", "Yes please, send the sample");
+  const shared = await lead("shared.example", "shared", "Yes please, send the sample again");
+  const failed = await lead("failedreview.example", "approved", "Yes!! send the short");
+  const { model, asked } = fakeModel({
+    "sales.autopilot.reply": (question) => {
+      const says = (text: string) => question.user.includes(text);
+      // A model that says yes too readily: the server's checks still hold where it may not be trusted.
+      if (says("how much")) return { replyType: "price_first", reason: "asks the price", subject: "Re: Your reel", body: `Here it is:\n${SAMPLE_LINK}\nThe price is on the call.`, sampleYes: false };
+      if (says("call Friday")) return yesAnswer({ body: `Here it is:\n${SAMPLE_LINK}\nFriday works: would 11:00 suit you?`, sampleYes: false });
+      if (says("send the reel please")) return yesAnswer({ body: `${YES_BODY}\nhttps://acme.example/more` });
+      if (says("Yes please send")) return yesAnswer({ body: "Thank you! I'll share it shortly." });
+      return yesAnswer();
+    },
+    "sales.autopilot.review": (question) => question.user.includes("send the short") ? { result: "fail", issues: ["Their message needs a person"], notes: "" } : PASS,
+  });
+  const { autopilot, queued } = runner(e, model, fakeReader({}).reader);
+  await autopilot.runOnce(v.ventureId);
+  const replyOf = async (leadId: string) => db.collection("sales_drafts").findOne({ leadId, purpose: "reply" });
+  assert.deepEqual(queued, [String((await replyOf(clear))!._id)], "only the clear yes is queued");
+  for (const leadId of [price, call, noLink, shared]) {
+    const reply = (await replyOf(leadId))!;
+    assert.deepEqual([reply.status, reply.autoSend], ["ready", undefined], "an ordinary answer for a person");
+  }
+  assert.equal(await replyOf(otherLink), null, "an answer with another link is never written");
+  assert.equal(await replyOf(notApproved), null, "a sample still to approve is no link to send");
+  const sentBack = (await replyOf(failed))!;
+  assert.equal(sentBack.status, "needs_changes");
+  assert.equal(sentBack.autoSend?.kind, "sample_yes", "marked, but it failed the check: it isn't queued");
+  // Only where the sample is approved and unsent is Claude asked at all.
+  for (const says of ["send the sample again", "Yes please, send the sample"]) assert.ok(!asked.find((item) => item.user.includes(says))!.system.includes("Set sampleYes true"), says);
+  assert.ok(asked.find((item) => item.user.includes("Yes, send it over"))!.system.includes("Set sampleYes true"));
+  // The same yes in a venture with the switch off: an ordinary answer, never queued, and Claude isn't asked whether it is a yes.
+  const off = await venture(e, { judge: false, write: false, followUps: false });
+  const plain = await addLead(e, off.pipelineId, "offyes.example");
+  await db.collection("opportunities").updateOne({ _id: plain }, { $set: { sample: sampleOf("approved") } });
+  expectStatus(await e.app("head", "POST", `/sales/leads/${plain}/activities`, { kind: "email", direction: "in", body: "Yes, send it over" }), 201);
+  const quiet = fakeModel({ "sales.autopilot.reply": () => yesAnswer(), "sales.autopilot.review": () => PASS });
+  const offRun = runner(e, quiet.model, fakeReader({}).reader);
+  await offRun.autopilot.runOnce(off.ventureId);
+  const plainReply = (await db.collection("sales_drafts").findOne({ leadId: plain, purpose: "reply" }))!;
+  assert.deepEqual([plainReply.status, plainReply.autoSend, offRun.queued], ["ready", undefined, []]);
+  assert.match(quiet.asked[0]!.system, /Set sampleYes to false/);
+});
+
+test("checks on the records before it is queued: edited after review, a do-not-contact lead, a later message, another answer waiting, an old message, a play's unread first batch", skip, async () => {
+  const e = await getEnv();
+  const db = e.database.db;
+  // This file shares one app, and its writes (all as "head") share one rate-limit window: these flows add many, so the count starts fresh.
+  await db.collection("api_rate_limits").deleteMany({});
+  // Sorting replies and the check are on (the switch needs both); the answers below are sorted and checked already, so no call is made.
+  const v = await venture(e, { judge: false, write: false, followUps: false, sampleOnYes: true });
+  const now = new Date();
+  let n = 0;
+  /** A yes and the autopilot's reviewed answer to it, as the reply step leaves them. */
+  const answered = async (extra: Record<string, unknown> = {}, at = new Date(now.getTime() - 5 * 60_000)) => {
+    const leadId = await addLead(e, v.pipelineId, `records${++n}.example`);
+    await db.collection("opportunities").updateOne({ _id: leadId }, { $set: { sample: sampleOf("approved") } });
+    const activityId = String(expectStatus(await e.app("head", "POST", `/sales/leads/${leadId}/activities`, { kind: "email", direction: "in", body: "Yes, send it" }), 201).data.activity.id);
+    await db.collection("sales_activities").updateOne({ _id: activityId }, { $set: { replyType: "interested", at, message: { accountId: "box-records", externalId: `<yes-${n}@records.example>`, threadKey: `<yes-${n}@records.example>`, from: `sales@records${n}.example` } } });
+    const session = `auto-w:records-${n}`;
+    const draftId = `records-${n}-${suffix}`;
+    await db.collection("sales_drafts").insertOne({ _id: draftId, workspaceId: "workspace-a", ventureId: v.ventureId, leadId, inReplyTo: activityId, channel: "email", purpose: "reply", subject: "Re: Your reel", body: YES_BODY, status: "ready", authorId: "user-head", authorVia: "claude", authorSessionId: session, review: { result: "pass", issues: [], notes: "", via: "claude", by: "user-head", at: now, sessionId: "auto-r:records" }, autoSend: { kind: "sample_yes", activityId, at: now, sessionId: session }, createdAt: now, updatedAt: now, ...extra });
+    return { leadId, activityId, draftId };
+  };
+  const good = await answered();
+  const edited = await answered({ authorSessionId: "chat-session-9" });
+  const patched = await answered();
+  const suppressed = await answered();
+  await db.collection("opportunities").updateOne({ _id: suppressed.leadId }, { $set: { doNotContact: true } });
+  const wroteAgain = await answered();
+  await db.collection("sales_activities").insertOne({ _id: `again-${suffix}`, workspaceId: "workspace-a", ventureId: v.ventureId, leadId: wroteAgain.leadId, kind: "email", direction: "in", body: "Also, what does it cost?", replyType: "price_first", at: now, createdAt: now });
+  const twice = await answered();
+  await db.collection("sales_drafts").insertOne({ _id: `twice-other-${suffix}`, workspaceId: "workspace-a", ventureId: v.ventureId, leadId: twice.leadId, inReplyTo: twice.activityId, channel: "whatsapp", purpose: "reply", body: "Here it is", status: "draft", authorId: "user-head", authorVia: "app", createdAt: now, updatedAt: now });
+  const old = await answered({}, new Date(now.getTime() - 4 * 24 * 3_600_000));
+  const play = `play-unread-${suffix}`;
+  await db.collection("sales_plays").insertOne({ _id: play, workspaceId: "workspace-a", ventureId: v.ventureId, name: "Unread", status: "running", firstBatchReviewed: false, batchSize: 10, createdAt: now, updatedAt: now });
+  const unread = await answered({ playId: play });
+  // Only the autopilot's own check (told the answer goes out unread) lets it go: a person's pass in the app, or a Claude chat's (a
+  // start_sales session, told "ready for you to send"), leaves it for a person.
+  const personPassed = await answered({ review: { result: "pass", issues: [], notes: "", via: "app", by: "user-head", at: now } });
+  const chatPassed = await answered({ review: { result: "pass", issues: [], notes: "", via: "claude", by: "user-head", at: now, sessionId: "ses_reviewchat_000001" } });
+  // A person marked their message handled, or answered them meanwhile (the Mail page, a call): theirs.
+  const handled = await answered();
+  await db.collection("sales_activities").updateOne({ _id: handled.activityId }, { $set: { handledAt: now, handledBy: "user-head" } });
+  const answeredByHand = await answered();
+  await db.collection("sales_activities").insertOne({ _id: `byhand-out-${suffix}`, workspaceId: "workspace-a", ventureId: v.ventureId, leadId: answeredByHand.leadId, actorId: "user-head", via: "app", kind: "email", direction: "out", body: "Here you go", at: now, createdAt: now });
+  // Logged by hand, not filed from a connected mailbox: nothing to answer from.
+  const logged = await answered();
+  await db.collection("sales_activities").updateOne({ _id: logged.activityId }, { $unset: { message: "" } });
+  // A person edits one in the app: back to review, and never sent by itself again.
+  expectStatus(await e.app("head", "PATCH", `/sales/drafts/${patched.draftId}`, { body: `${YES_BODY} Enjoy!` }), 200);
+  const afterPatch = (await db.collection("sales_drafts").findOne({ _id: patched.draftId }))!;
+  assert.deepEqual([afterPatch.status, afterPatch.autoSend], ["in_review", undefined]);
+  await db.collection("sales_drafts").deleteOne({ _id: patched.draftId });
+  // Nobody sets the mark through the API (a yes of its own, sorted already, that no answer waits for).
+  const spare = await addLead(e, v.pipelineId, "records-forged.example");
+  const spareYes = `forged-in-${suffix}`;
+  await db.collection("sales_activities").insertOne({ _id: spareYes, workspaceId: "workspace-a", ventureId: v.ventureId, leadId: spare, actorId: "user-head", via: "app", kind: "email", direction: "in", body: "Yes, send it", replyType: "interested", at: now, createdAt: now });
+  const forged = expectStatus(await e.app("head", "POST", `/sales/leads/${spare}/drafts`, { channel: "email", purpose: "reply", inReplyTo: spareYes, subject: "Re", body: YES_BODY, submit: true, autoSend: { kind: "sample_yes", activityId: spareYes, at: now.toISOString() } }), 201).data;
+  assert.equal((await db.collection("sales_drafts").findOne({ _id: forged.id }))!.autoSend, undefined);
+  await db.collection("sales_drafts").deleteOne({ _id: forged.id });
+  const { model, asked } = fakeModel({});
+  const { autopilot, queued } = runner(e, model, fakeReader({}).reader);
+  await autopilot.runOnce(v.ventureId);
+  assert.equal(asked.length, 0);
+  assert.deepEqual(queued, [good.draftId], "only the answer whose records all check out");
+  for (const row of [edited, suppressed, wroteAgain, twice, old, unread, personPassed, chatPassed, handled, answeredByHand, logged]) assert.equal((await db.collection("sales_drafts").findOne({ _id: row.draftId }))!.status, "ready", "it waits for a person");
+});
+
+test("settings: only the run-as person switches on the sample link by itself; switching it, the replies step or the autopilot off takes its queued answers out at once", skip, async () => {
+  const e = await getEnv();
+  const db = e.database.db;
+  // This file shares one app, and its writes (all as "head") share one rate-limit window: these flows add many, so the count starts fresh.
+  await db.collection("api_rate_limits").deleteMany({});
+  const v = await venture(e, { judge: false, write: false, review: false, followUps: false, send: "automatic" });
+  const path = `/sales/autopilot?ventureId=${v.ventureId}`;
+  const base = { enabled: true, judge: false, write: false, review: true, followUps: false, send: "automatic" };
+  const notYours = expectStatus(await e.app("admin", "PUT", path, { ...base, sampleOnYes: true }), 403);
+  assert.match(notYours.body.error.message, /Only Person head can switch on sending the sample link by itself: it goes from their mailbox/);
+  assert.equal(expectStatus(await e.app("head", "PUT", path, { ...base, sampleOnYes: true }), 200).data.settings.sampleOnYes, true);
+  expectStatus(await e.app("admin", "PUT", path, { ...base, sampleOnYes: true, dailyLeadLimit: 30 }), 200);
+  // Queued answers (and an automatic first email) leave when their switch goes off; the first email stays.
+  const now = new Date();
+  const queuedRow = async (id: string, kind?: string) => db.collection("sales_drafts").insertOne({ _id: `${id}-${suffix}`, workspaceId: "workspace-a", ventureId: v.ventureId, leadId: `lead-${id}`, channel: "email", purpose: kind ? "reply" : "first_touch", body: "x", status: "ready", sendQueue: { at: now, by: "user-head", auto: true, ...(kind ? { kind } : {}), version: now, notBefore: now, attempts: 0 }, createdAt: now, updatedAt: now });
+  await queuedRow("yes-a", "sample_yes");
+  await queuedRow("cold-a");
+  expectStatus(await e.app("head", "PUT", path, { ...base, sampleOnYes: false }), 200);
+  assert.equal((await db.collection("sales_drafts").findOne({ _id: `yes-a-${suffix}` }))!.sendQueue, undefined);
+  assert.ok((await db.collection("sales_drafts").findOne({ _id: `cold-a-${suffix}` }))!.sendQueue, "automatic sending is still on");
+  const audit = (await db.collection("audit_events").find({ action: "sales.autopilot.update", ventureId: v.ventureId }).sort({ occurredAt: -1 }).limit(1).toArray())[0]!;
+  assert.deepEqual([audit.metadata.dropped, audit.metadata.sampleOnYes], [1, false]);
+  // Switched off by its person, nobody else switches it back on from their mailbox.
+  expectStatus(await e.app("admin", "PUT", path, { ...base, sampleOnYes: true }), 403);
+  expectStatus(await e.app("head", "PUT", path, { ...base, sampleOnYes: true }), 200);
+  // The replies step off: the answers leave; leaving "automatic" keeps them.
+  await queuedRow("yes-b", "sample_yes");
+  expectStatus(await e.app("head", "PUT", path, { ...base, send: "after_approval", sampleOnYes: true }), 200);
+  assert.ok((await db.collection("sales_drafts").findOne({ _id: `yes-b-${suffix}` }))!.sendQueue, "it doesn't depend on the send mode");
+  assert.equal((await db.collection("sales_drafts").findOne({ _id: `cold-a-${suffix}` }))!.sendQueue, undefined);
+  expectStatus(await e.app("head", "PUT", path, { ...base, send: "after_approval", sampleOnYes: true, replies: false }), 200);
+  assert.equal((await db.collection("sales_drafts").findOne({ _id: `yes-b-${suffix}` }))!.sendQueue, undefined);
+  // Another head turning the step back on doesn't bring the answers back without the run-as person (any other change is theirs to make).
+  assert.match(expectStatus(await e.app("admin", "PUT", path, { ...base, send: "after_approval", sampleOnYes: true }), 403).body.error.message, /Only Person head can switch on sending the sample link by itself/);
+  expectStatus(await e.app("admin", "PUT", path, { ...base, send: "after_approval", sampleOnYes: true, replies: false, dailyLeadLimit: 31 }), 200);
+  expectStatus(await e.app("admin", "PUT", path, { ...base, send: "after_approval", sampleOnYes: false }), 200);
+  // The separate check counts the same: off, the answers leave; back on, only the run-as person turns it on again.
+  expectStatus(await e.app("head", "PUT", path, { ...base, send: "after_approval", sampleOnYes: true }), 200);
+  await queuedRow("yes-r", "sample_yes");
+  expectStatus(await e.app("admin", "PUT", path, { ...base, send: "after_approval", sampleOnYes: true, review: false }), 200);
+  assert.equal((await db.collection("sales_drafts").findOne({ _id: `yes-r-${suffix}` }))!.sendQueue, undefined, "the check off: its answers leave");
+  expectStatus(await e.app("admin", "PUT", path, { ...base, send: "after_approval", sampleOnYes: true }), 403);
+  // The autopilot off, or working as someone else: they leave too.
+  expectStatus(await e.app("head", "PUT", path, { ...base, send: "after_approval", sampleOnYes: true }), 200);
+  await queuedRow("yes-c", "sample_yes");
+  const taken = expectStatus(await e.app("admin", "PUT", path, { ...base, send: "after_approval", runAsUserId: "user-admin", sampleOnYes: true }), 200).data;
+  assert.equal(taken.settings.sampleOnYes, true, "the admin switched it on for their own mailbox");
+  assert.equal((await db.collection("sales_drafts").findOne({ _id: `yes-c-${suffix}` }))!.sendQueue, undefined);
+  await queuedRow("yes-d", "sample_yes");
+  await db.collection("sales_drafts").updateOne({ _id: `yes-d-${suffix}` }, { $set: { "sendQueue.by": "user-admin" } });
+  expectStatus(await e.app("admin", "PUT", path, { ...base, enabled: false, send: "after_approval", runAsUserId: "user-admin", sampleOnYes: true }), 200);
+  assert.equal((await db.collection("sales_drafts").findOne({ _id: `yes-d-${suffix}` }))!.sendQueue, undefined);
+  // The tests after these start from a fresh rate-limit count too.
+  await db.collection("api_rate_limits").deleteMany({});
 });
 
 test("no starvation by channel: leads no channel can reach step aside for a day, so a reachable lead behind 20 of them is written", skip, async () => {

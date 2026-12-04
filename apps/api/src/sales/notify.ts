@@ -64,6 +64,15 @@ export async function notifyApprovalNeeded(ctx: SalesCtx, lead: AppDocument, dra
   }
 }
 
+/**
+ * "sales_reply": the app sent a creator their practice sample's link by itself, because they said yes to it (docs/sales-autopilot.md
+ * rule 10): the person it went from is told, with the lead as the link, once per draft.
+ */
+export async function notifySampleSent(ctx: SalesCtx, lead: AppDocument, draft: AppDocument, userId: string, now: Date): Promise<void> {
+  const where = draft.channel === "instagram" ? "on Instagram" : "by email";
+  await queueNotice(ctx, { userId, type: "sales_reply", title: `Sent the sample link to ${String(lead.companyName)} (they said yes)`, body: `They said yes to the practice sample, so the app answered ${where} with its link. Open the lead to see what went.`, resourceType: "opportunity", resourceId: String(lead._id), key: `draft:${String(draft._id)}:sample_yes_sent` }, now);
+}
+
 /** "sales_needs_you": a verdict left the lead waiting for a person's decision: its owner is told (once per time it lands there). */
 export async function notifyNeedsYou(ctx: SalesCtx, lead: AppDocument, verdictId: string, summary: string, now: Date, session?: ClientSession): Promise<void> {
   const owner = String(lead.ownerId);

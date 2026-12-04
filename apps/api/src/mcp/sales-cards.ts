@@ -216,7 +216,7 @@ const draftsCard: CardBuilder = (body) => {
   const rows = list(body.drafts);
   if (!rows.length) return null;
   return {
-    kind: "drafts", title: plural(rows.length, "draft"), subtitle: "Nothing goes out until a person sends it.",
+    kind: "drafts", title: plural(rows.length, "draft"), subtitle: "Nothing goes out until a person sends it (except the practice sample's link to a creator who said yes, where switched on).",
     items: rows.slice(0, 8).map((row): CardItem => ({
       title: `${str(row.company)}: ${stageLabel(row.channel)} ${stageLabel(row.purpose)}`.trim(), meta: dot(stageLabel(row.status), row.by && `by ${str(row.by)}`, row.yours && "written in this chat"),
       badges: present<CardBadge>([{ text: stageLabel(row.status), tone: row.status === "ready" ? "good" : row.status === "needs_changes" ? "warn" : "accent" }]),

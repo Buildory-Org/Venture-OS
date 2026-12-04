@@ -5,6 +5,7 @@
 // POST /sales/drafts/:id/review (reviewOutcome), via "claude". It never sets a person's approval.
 import { randomUUID } from "node:crypto";
 import { z } from "zod";
+import { SAMPLE_YES } from "@venture-studio/contracts";
 import { atomic, type AppDocument } from "../../db.js";
 import { AppError } from "../../errors.js";
 import { requireWriter } from "../access.js";
@@ -17,6 +18,12 @@ import { notifyApprovalNeeded } from "../notify.js";
 import { DATA_RULE, dataBlock, leadBlock, rulesText, type OfferContext } from "./prompt.js";
 
 export const reviewerSession = () => `auto-r:${randomUUID()}`;
+/**
+ * A review the autopilot's own reviewer saved (saveReview, via "claude", an `auto-r:` session). A Claude chat's review comes through the
+ * connector with a session start_sales gave it (`ses_…`), and a person's review is via "app": neither is ever this.
+ */
+export const isAutopilotReview = (review: { via?: unknown; sessionId?: unknown } | null | undefined): boolean =>
+  review?.via === "claude" && typeof review.sessionId === "string" && review.sessionId.startsWith("auto-r:");
 
 export const reviewAnswerSchema = z.object({ result: z.enum(["pass", "fail"]), issues: z.array(z.string()), notes: z.string() });
 export type ReviewAnswer = z.infer<typeof reviewAnswerSchema>;
@@ -33,10 +40,27 @@ const CHECKS = [
   "Never rewrite the draft. Pass it, or fail it with each exact fix needed as one issue (short, plain words). notes: anything else a person should know.",
 ].join("\n");
 
+/**
+ * For a reply that may carry the lead's practice sample link (docs/sales-samples.md), and for the one answer that goes out by itself
+ * (rule 10, `autoSend`): what the reviewer is told on top of the checks.
+ */
+function sampleChecks(draft: AppDocument, lead: AppDocument): string[] {
+  const sample = draft.purpose === "reply" ? sendableSample(lead) : undefined;
+  if (!sample) return [];
+  const allowed = `This reply may carry one more link besides check 4's: their practice sample, ${sample.link}, once, on its own line.`;
+  if (draft.autoSend?.kind !== SAMPLE_YES) return [allowed];
+  return [allowed, [
+    "This answer goes out by itself, without a person reading it, because their message was taken as a clear yes to the practice sample. Also fail it when:",
+    "- their message asks or says anything a person must answer: a question, the price, a condition, a call or meeting, another person, a complaint or a doubt;",
+    "- it doesn't carry the sample's link exactly once, on its own line, or carries any other link or address;",
+    "- it is more than a few short lines, asks for a call, names a price, or adds anything a person should decide.",
+  ].join("\n")];
+}
+
 export function reviewPrompt(draft: AppDocument, lead: AppDocument, offer: OfferContext | null, context: { signal: string; answering?: string }) {
   const system = [
     "You review a sales message before a person on the team sends it. You did not write it, and you only review.",
-    DATA_RULE, CHECKS,
+    DATA_RULE, CHECKS, ...sampleChecks(draft, lead),
     offer ? `The team's rules for this offer:\n${rulesText(offer)}` : "This lead has no offer with an approved packet: judge the message on the checks alone, and fail anything that makes a claim you cannot check.",
   ].join("\n\n");
   const user = [

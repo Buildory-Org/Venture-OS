@@ -1,7 +1,7 @@
 "use client";
 import { useEffect, useRef, useState } from "react";
 import clsx from "clsx";
-import type { AutopilotSendMode } from "@venture-studio/contracts";
+import { sampleYesOn, type AutopilotSendMode } from "@venture-studio/contracts";
 import { CircleAlert, Play, Sparkles } from "@/components/ui/icons";
 import { toast } from "@/components/ui/toast";
 import { describeError } from "@/lib/errors";
@@ -23,7 +23,7 @@ const STEPS: { key: StepKey; title: string; line: string }[] = [
   { key: "write", title: "Write first messages", line: "Writes the first message for each lead worth contacting: an email, or an Instagram or LinkedIn message you send by hand when email can't reach them." },
   { key: "review", title: "Check every draft", line: "A separate pass checks each message against the offer's rules before a person sees it." },
   { key: "followUps", title: "Write the one follow-up", line: "One follow-up when nobody replied, then it stops." },
-  { key: "replies", title: "Sort replies and draft answers", line: "Sorts each reply and drafts an answer for a person to send. Opt-outs go on the do-not-contact list at once." },
+  { key: "replies", title: "Sort replies and draft answers", line: "Sorts each reply and drafts an answer for a person to send (only the practice sample's link can go by itself, with its switch below). Opt-outs go on the do-not-contact list at once." },
 ];
 
 const STATE_BADGE: Record<AutopilotStatus["state"], { label: string; tone: "neutral" | "green" | "amber" }> = {
@@ -74,16 +74,23 @@ function CardForm({ ventureId, status, viewer, emailCap, onSaved }: { ventureId:
   const runAsName = isMe ? viewer.name : storedName;
   const theirMailbox = isMe ? "your mailbox" : runAsName ? `${runAsName}'s mailbox` : "the mailbox of the person it works as";
   const tookOver = !!storedId && storedId !== viewer.id && isMe;
-  // "Automatic" is switched on only by the person whose mailbox sends; anyone who may edit can keep it on or step it down.
+  // "Automatic" is switched on only by the person whose mailbox sends; anyone who may edit can keep it on or step it down. The same for
+  // sending the sample link by itself (docs/sales-autopilot.md rule 10).
   const canPickAuto = isMe;
+  // Another head keeps the sample link sent by itself only while it works for the same person now (sampleYesOn, the server's own rule):
+  // turning the autopilot or one of its steps back on never brings it back without that person. Switching it off is open to anyone.
+  const sampleCanTurnOn = isMe || (sampleYesOn(saved) && saved.runAsUserId === runAsId);
+  const sampleOn = form.sampleOnYes && (sampleCanTurnOn || !sampleYesOn(form));
+  const sampleLocked = !sampleOn && !sampleCanTurnOn;
   const count = Number(limit);
   // Nobody stored and the autopilot off: nothing to name yet (it becomes the viewer when switched on).
-  const next: Settings = { ...form, dailyLeadLimit: count, ...(form.runAsUserId || form.enabled ? { runAsUserId: runAsId } : {}) };
+  const next: Settings = { ...form, sampleOnYes: sampleOn, dailyLeadLimit: count, ...(form.runAsUserId || form.enabled ? { runAsUserId: runAsId } : {}) };
   const dirty = JSON.stringify(next) !== JSON.stringify(saved);
   // What the server takes back out of the send queue on save: emails queued automatically go when the sender changes, the venture is
-  // switched off, or "Automatic" is left.
-  const unqueues = status.waiting.queued > 0 && saved.enabled && saved.send === "automatic"
-    && ((!!storedId && next.runAsUserId !== storedId) || !next.enabled || next.send !== "automatic");
+  // switched off, or "Automatic" is left; sample links queued by themselves when their switch (or sorting replies, or the check) goes off too.
+  const stopsAll = (!!storedId && next.runAsUserId !== storedId) || !next.enabled;
+  const unqueues = status.waiting.queued > 0 && saved.enabled
+    && ((saved.send === "automatic" && (stopsAll || next.send !== "automatic")) || (sampleYesOn(saved) && (stopsAll || !sampleYesOn(next))));
   const general = status.blockers.find((blocker) => !blocker.step);
   // The server names a blocker per step; the same sentence once is enough. With the autopilot off on the server, only that sentence.
   const blockers = [...new Set(status.blockers.filter((blocker) => status.server.on || !blocker.step).map((blocker) => blocker.text))];
@@ -95,11 +102,12 @@ function CardForm({ ventureId, status, viewer, emailCap, onSaved }: { ventureId:
     setForm((current) => ({ ...current, enabled: on, ...(on && !current.runAsUserId ? { runAsUserId: viewer.id } : {}) }));
   }
   function takeOver() {
-    // "Automatic" was set for the other person's mailbox: it does not carry over to the viewer's without their own explicit choice.
-    setForm((current) => ({ ...current, runAsUserId: viewer.id, ...(current.send === "automatic" ? { send: "after_approval" as const } : {}) }));
+    // "Automatic" and the sample link sent by itself were set for the other person's mailbox: they don't carry over to the viewer's without
+    // their own explicit choice.
+    setForm((current) => ({ ...current, runAsUserId: viewer.id, sampleOnYes: false, ...(current.send === "automatic" ? { send: "after_approval" as const } : {}) }));
     setConfirmAuto(false);
   }
-  function giveBack() { setForm((current) => ({ ...current, runAsUserId: storedId, send: current.send === "after_approval" && saved.send === "automatic" ? "automatic" : current.send })); }
+  function giveBack() { setForm((current) => ({ ...current, runAsUserId: storedId, sampleOnYes: saved.sampleOnYes, send: current.send === "after_approval" && saved.send === "automatic" ? "automatic" : current.send })); }
   function pickSend(mode: AutopilotSendMode) {
     if (mode === "automatic" && form.send !== "automatic") { if (canPickAuto) setConfirmAuto(true); return; }
     setConfirmAuto(false); set("send", mode);
@@ -128,7 +136,7 @@ function CardForm({ ventureId, status, viewer, emailCap, onSaved }: { ventureId:
   }
 
   const sends: { mode: AutopilotSendMode; title: string; line: string }[] = [
-    { mode: "by_hand", title: "You send each message", line: "Nothing goes out until a person sends it from Review." },
+    { mode: "by_hand", title: "You send each message", line: "Nothing goes out until a person sends it from Review, except the practice sample's link when its switch below is on." },
     { mode: "after_approval", title: "You approve, the app sends", line: `Approved emails go from your mailbox, a few minutes apart, inside the daily limit of ${plural(emailCap, "email")} a person.` },
     { mode: "automatic", title: "Automatic after the first batch", line: `Once a head has approved a play's first batch, emails that pass the check go out from ${theirMailbox} without a tap.` },
   ];
@@ -200,9 +208,19 @@ function CardForm({ ventureId, status, viewer, emailCap, onSaved }: { ventureId:
             })}</div>
             {confirmAuto && <div role="alertdialog" aria-labelledby="autopilot-auto-q" aria-describedby="autopilot-auto-body" className="vso-fade-enter mt-3 rounded-2xl border border-warning-text/30 bg-warning-surface p-4">
               <p id="autopilot-auto-q" className="text-sm font-bold text-warning-text">Send emails without a person reading each one?</p>
-              <p id="autopilot-auto-body" className="mt-1 text-xs leading-5 text-warning-text">Once a head has approved a play&apos;s first batch, every first email and follow-up for that play that passes the check goes out from {theirMailbox} without anyone reading it first. Up to {plural(emailCap, "email")} a day, on working days, a few minutes apart. Replies are never answered by themselves, and anyone on the do-not-contact list is never written to.</p>
+              <p id="autopilot-auto-body" className="mt-1 text-xs leading-5 text-warning-text">Once a head has approved a play&apos;s first batch, every first email and follow-up for that play that passes the check goes out from {theirMailbox} without anyone reading it first. Up to {plural(emailCap, "email")} a day, on working days, a few minutes apart. Replies are never answered by themselves (except the practice sample&apos;s link, when its switch below is on), and anyone on the do-not-contact list is never written to.</p>
               <div className="mt-3 flex flex-wrap gap-2"><button ref={confirmButton} type="button" onClick={() => { set("send", "automatic"); setConfirmAuto(false); }} className={clsx(primaryClass, "max-sm:flex-1")}>Yes, send automatically</button><button type="button" onClick={() => setConfirmAuto(false)} className={clsx(secondaryClass, "max-sm:flex-1")}>Keep it as it is</button></div>
             </div>}
+            {/* The one reply the app sends by itself (docs/sales-autopilot.md rule 10): only the person whose mailbox sends switches it on. */}
+            <label className={clsx("mt-3 flex items-start gap-3 rounded-xl border p-3 transition-[background-color,border-color] duration-150", sampleOn ? "border-primary-600 bg-primary-50" : "border-neutral-200 bg-white", edit && !sampleLocked && "cursor-pointer", sampleLocked && "opacity-70")}>
+              <span className="min-w-0 flex-1">
+                <span className={clsx("block text-[13px] font-bold", sampleOn ? "text-primary-900" : "text-neutral-800")}>Send the sample link by itself when a creator says yes</span>
+                <span id="autopilot-sample-line" className={clsx("mt-0.5 block text-xs leading-5", sampleOn ? "text-primary-800" : "text-neutral-500")}>When a creator clearly says yes to the practice sample, the app replies with its link from {theirMailbox} (or the Instagram account) within a few minutes. Any other reply still waits for you.</span>
+                {sampleOn && (!form.replies || !form.review) && <span className="mt-1.5 block text-xs font-semibold leading-5 text-neutral-600">It works only while &ldquo;Sort replies and draft answers&rdquo; and &ldquo;Check every draft&rdquo; are on.</span>}
+                {sampleLocked && edit && <span id="autopilot-sample-locked" className="mt-1.5 block text-xs font-semibold leading-5 text-neutral-600">Only {runAsName ?? "the person it works as"} can switch this on: the answer goes from their mailbox.</span>}
+              </span>
+              <input type="checkbox" role="switch" aria-label="Send the sample link by itself when a creator says yes" aria-describedby={sampleLocked ? "autopilot-sample-line autopilot-sample-locked" : "autopilot-sample-line"} checked={sampleOn} disabled={!edit || sampleLocked} onChange={(event) => set("sampleOnYes", event.target.checked)} className="vso-toggle mt-0.5" />
+            </label>
           </fieldset>
         </div>
 

@@ -65,8 +65,14 @@ const TEMPLATE_REQUIRED: ErrorCode = "TEMPLATE_REQUIRED";
  * `queueEntry`: the send queue's own send (send-queue.ts), the entry's `sendQueue.at`: the draft is claimed only while that entry still
  * waits (a person who took it out of the queue meanwhile wins), and the entry stays until the outcome is known. Any other send takes a
  * queued draft out of the queue when it claims it: a person sending it now is sending it by hand.
+ * Set by the send queue only, never from a request: `answerTo`, the email address the answer goes to instead of the lead's first one (the
+ * answer to a yes to the practice sample goes to the address that wrote); `recheck`, its own checks, run again under the claims right
+ * before the provider call (a refusal gives every claim back, like any blocker).
  */
-export type SendInput = { accountId?: string | undefined; template?: { name: string; language: string; variables: string[] } | undefined; requestId: string; expectedUpdatedAt?: string | undefined; queueEntry?: Date | undefined };
+export type SendInput = {
+  accountId?: string | undefined; template?: { name: string; language: string; variables: string[] } | undefined; requestId: string; expectedUpdatedAt?: string | undefined; queueEntry?: Date | undefined;
+  answerTo?: string | undefined; recheck?: ((draft: AppDocument, lead: AppDocument) => Promise<string | undefined>) | undefined;
+};
 
 /**
  * The day's cap for the sender is used up. The same 409 as claimSendSlot's for people; the send queue tells it apart (it waits for the next
@@ -208,6 +214,11 @@ export async function recipientFor(ctx: SalesCtx, account: AppDocument, lead: Ap
   const target = targetFrom(lead, channel, contact);
   if ("refused" in target) throw new AppError(409, "CONFLICT", target.refused);
   return target;
+}
+
+/** The recipient of this send: `answerTo` for an email when the send queue names it (see SendInput), else recipientFor. */
+async function sendTargetOf(ctx: SalesCtx, account: AppDocument, lead: AppDocument, channel: SendChannel, input: SendInput): Promise<{ to: string; toName?: string }> {
+  return channel === "email" && input.answerTo ? { to: input.answerTo } : recipientFor(ctx, account, lead, channel);
 }
 
 export type SendTarget = { channel: SendChannel; to: string };
@@ -439,7 +450,10 @@ async function prepareSend(ctx: SalesCtx, env: ChannelEnv, claimed: AppDocument,
   // ...and only one version of a message goes out: another one being sent now (or sent meanwhile) stops this one.
   const blocker = sendBlocker(claimed, lead, play, settings) ?? footerBlocker(settings, channel, claimed.purpose, lead) ?? (input.queueEntry && channel === "email" ? unprovenReason(lead) : undefined) ?? await versionBlocker(ctx, claimed) ?? await addressBlocker(ctx, claimed, lead);
   if (blocker) throw new AppError(409, "CONFLICT", blocker);
-  const target = await recipientFor(ctx, account, lead, channel);
+  // The send queue's own checks for this message, on the records as they are now, under the claims (a message that came in meanwhile).
+  const again = input.recheck ? await input.recheck(claimed, lead) : undefined;
+  if (again) throw new AppError(409, "CONFLICT", again);
+  const target = await sendTargetOf(ctx, account, lead, channel, input);
   const replied = claimed.inReplyTo ? await db.collection("sales_activities").findOne({ _id: String(claimed.inReplyTo), workspaceId: ctx.workspaceId }) : null;
   const inReplyTo = replyRef(replied, account, channel);
   const subject = subjectOf(claimed, replied, channel);
@@ -502,7 +516,7 @@ export async function sendDraftThrough(ctx: SalesCtx, env: ChannelEnv, draft: Ap
   const accountId = String(account._id);
   if (missingSecrets(env, account).length) throw new AppError(409, "CONFLICT", `${String(account.label)} needs to be reconnected: its saved ${channel === "email" ? "password" : "token"} can't be read. Enter it again in Sales > Channels`);
   const now = new Date();
-  const target = await recipientFor(ctx, account, lead, channel);
+  const target = await sendTargetOf(ctx, account, lead, channel, input);
   await checkWindow(ctx, account, lead, channel, input.template, now);
   const day = localDay(now, calendarOf(settings));
 

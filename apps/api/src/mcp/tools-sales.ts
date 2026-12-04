@@ -463,7 +463,7 @@ export function registerSalesTools(tool: Register, ctx: ToolContext, look: Look)
     const mode = await sessionModeOf(ctx, sessionId);
     const counts = [waitingForReview && `${waitingForReview} waiting for review`, ready && `${ready} ready for a person to send`, drafts.filter((draft) => draft.status === "needs_changes").length && `${drafts.filter((draft) => draft.status === "needs_changes").length} sent back with fixes`].filter(Boolean);
     return guided(
-      drafts.length ? `${plural(drafts.length, "draft")}${counts.length ? `: ${counts.join(", ")}` : ""}. Nothing goes out until a person sends it.` : "No drafts match.",
+      drafts.length ? `${plural(drafts.length, "draft")}${counts.length ? `: ${counts.join(", ")}` : ""}. Nothing goes out until a person sends it, with one exception: where a venture switched it on, the app answers a creator's clear yes to their practice sample with its link by itself, after the autopilot's own check.` : "No drafts match.",
       !drafts.length ? ["Write drafts for the recommended leads", "Find new leads", "Go back to today's overview"]
         : mode === "review" ? ["Review the first draft in the list", "Look at the lead behind it first", "Pass or fail them one by one"]
           : waitingForReview ? ["Review drafts: open a new chat and say “review drafts”", "Fix the drafts that need changes", "Open them in the app"] : ["Open the ready drafts in the app and send them", "Fix the drafts that need changes", "Write the next draft"],
@@ -827,7 +827,7 @@ export function registerSalesTools(tool: Register, ctx: ToolContext, look: Look)
       }
       const reviewedLead = reviewed.leadId ? await api<any>("GET", `/leads/${enc(String(reviewed.leadId))}`).then((detail) => detail.lead, () => undefined) : undefined;
       return guided(
-        input.result === "pass" ? "Passed. It is ready for you to send from your own mail or phone (a head approves the first batch of a play in the app)." : `Sent back with ${plural(input.issues.length, "fix", "fixes")}. The writer chat fixes it and it comes back here for another review.`,
+        input.result === "pass" ? "Passed. It is ready for you to send from your own mail or phone (a head approves the first batch of a play in the app). A draft passed here is never sent by itself: the only answer the app sends by itself is the practice sample's link to a creator who clearly said yes, where the venture switched that on, and only after the autopilot's own check." : `Sent back with ${plural(input.issues.length, "fix", "fixes")}. The writer chat fixes it and it comes back here for another review.`,
         input.result === "pass" ? ["Review the next draft", "Open it in the app to send it", "See what else is waiting"] : ["Review the next draft", "Open it in the app", "See what else is waiting"],
         compact({
           draftId: reviewed.id, company: clip(reviewedLead?.companyName, 160), offer: await offers.nameOf(reviewedLead?.offerId), result: input.result, status: reviewed.status, issues: input.issues.length ? input.issues : undefined,

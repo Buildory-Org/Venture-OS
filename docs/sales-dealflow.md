@@ -25,8 +25,10 @@ The spec (data, API, the connector's tools, the finder, the screens and the migr
   person can also approve a batch and let the app send those emails from their mailbox, spaced, inside the daily caps.
   The one case with no tap per message is a venture a head switched to "automatic": emails on a play whose first batch
   a head approved go out once they pass review, from the mailbox of the person the autopilot works as. Email only:
-  the app never sends WhatsApp, Instagram or LinkedIn by itself, and never answers a reply by itself. Claude through
-  the connector still sends nothing.
+  the app never sends WhatsApp, Instagram or LinkedIn by itself, and never answers a reply by itself, with one
+  exception: with the venture's "Send the sample link by itself" switch on, a creator who clearly says yes to their
+  practice sample gets its link a few minutes later, by email or on Instagram, after the server's own checks
+  (`docs/sales-autopilot.md` rule 10). Claude through the connector still sends nothing.
 - **No cold first WhatsApp.** A WhatsApp draft can be marked sent only when the lead has `whatsappOptIn`
   (they messaged us, or said yes on a call or by email). First touch is a call, or an email ending with a
   `wa.me` link.

@@ -171,6 +171,7 @@ export function salesDraftRoutes(database: Database): Router {
 
   // Editing the text sends the draft back to review and clears the review and any approval. A person's own ready reply stays ready when a
   // person edits it in the app: the editor (the lead's owner, a head or an admin) approves the new text. Claude's edit sends it to review.
+  // An edited answer to a yes to the practice sample is never sent by itself (`autoSend` cleared): a person sends it.
   router.patch("/drafts/:id", async (req, res) => {
     const ctx = salesCtx(database, req);
     const { draft, lead } = await loadDraft(database, ctx, idSchema.parse(req.params.id));
@@ -185,11 +186,11 @@ export function salesDraftRoutes(database: Database): Router {
       const changed = keepsReady
         ? await db.collection("sales_drafts").updateOne({ _id: draft._id, status: "ready", purpose: "reply", authorVia: "app", "personApproval.own": true, sendLock: null }, {
           $set: { ...text, authorId: ctx.actor.id, authorVia: ctx.via, personApproval: { by: ctx.actor.id, at: now, byHead: isHeadOf(ctx.actor, lead.ventureId), own: true }, updatedAt: now },
-          $unset: { review: "", authorSessionId: "", ...OUT_OF_QUEUE },
+          $unset: { review: "", authorSessionId: "", autoSend: "", ...OUT_OF_QUEUE },
         }, { session })
         : await db.collection("sales_drafts").updateOne({ _id: draft._id, status: { $in: [...OPEN_DRAFT_STATUSES] }, sendLock: null }, {
           $set: { ...text, status: "in_review", authorId: ctx.actor.id, authorVia: ctx.via, updatedAt: now, ...(input.sessionId ? { authorSessionId: input.sessionId } : {}) },
-          $unset: { review: "", personApproval: "", ...OUT_OF_QUEUE, ...(input.sessionId ? {} : { authorSessionId: "" }) },
+          $unset: { review: "", personApproval: "", autoSend: "", ...OUT_OF_QUEUE, ...(input.sessionId ? {} : { authorSessionId: "" }) },
         }, { session });
       if (!changed.matchedCount) throw new AppError(409, "CONFLICT", "This draft changed: reload it and try again");
       const meta: Record<string, boolean> = { ...(keepsReady ? { ownReply: true } : {}), ...unqueuedMeta(draft) };

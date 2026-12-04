@@ -14,8 +14,13 @@
 //   stay queued), and no automatic sending from a domain without SPF and DMARC records.
 // - Whatever takes a draft out of the queue without a person asking (a changed draft, a blocker, no mailbox, three failures, an unclear send)
 //   is audited with the reason and told to the sender, with a link to the draft.
+// - One kind of reply is queued (docs/sales-autopilot.md rule 10): the autopilot's answer to a creator's clear yes to their practice sample
+//   (`kind` "sample_yes"), by email or on Instagram where they wrote, 2 to 6 minutes later, any day and hour. Only the autopilot queues it,
+//   as the run-as person, after the server's checks (autopilot/sample-yes.ts), which run again right before it is sent. Everything else
+//   above holds for it, except the working window and the spacing of cold email (it is an answer, not cold email).
 import { randomUUID } from "node:crypto";
 import { hostname } from "node:os";
+import { SAMPLE_YES } from "@venture-studio/contracts";
 import { audit } from "../../audit.js";
 import type { AppDb, AppDocument, Database } from "../../db.js";
 import { atomic } from "../../db.js";
@@ -26,12 +31,14 @@ import { auditSales, settingsFor, type SalesCtx } from "../ctx.js";
 import { CHANNEL_WORDS, sendBlocker } from "../drafts.js";
 import { loadLead, requireLeadEditor, versionBlocker } from "../leads.js";
 import { calendarOf, loadSettings } from "../settings.js";
-import { WORK_START_HOUR, inWorkingWindow, localDay, localMoment, nextWorkingDate } from "../workdays.js";
-import { missingSecrets, usableAccounts, type ChannelEnv } from "./accounts.js";
+import { WORK_START_HOUR, inWorkingWindow, localDay, localMoment, nextWorkingDate, shiftDate } from "../workdays.js";
+import { missingSecrets, pickSendAccount, usableAccounts, type ChannelEnv } from "./accounts.js";
 import { pickMailbox } from "./pool.js";
-import { STALE_SEND_MS, SendCapReached, SendFailed, flipStaleSend, footerBlocker, sendDraftThrough } from "./dispatch.js";
-import { DNS_RECHECK_MS, PASSWORD_PAUSE_MS, SLOW_DOWN_PAUSE_MS, addressBlocker, canReceiveMail, guardOf, noteBadAddress, pauseMailbox, pausedNow, recordsProblem, senderRecordsFor, spaceMailbox } from "./mailbox-guard.js";
+import { STALE_SEND_MS, SendCapReached, SendFailed, flipStaleSend, footerBlocker, recipientFor, sendDraftThrough } from "./dispatch.js";
+import { DNS_RECHECK_MS, PASSWORD_PAUSE_MS, SLOW_DOWN_PAUSE_MS, addressBlocker, badAddressFor, canReceiveMail, guardOf, noteBadAddress, pauseMailbox, pausedNow, recordsProblem, senderRecordsFor, spaceMailbox } from "./mailbox-guard.js";
 import { unprovenReason } from "../reach/address-check.js";
+import { sampleYesBlocker, sampleYesDelayMs, sampleYesMessage, sampleYesOn, sampleYesRoute } from "../autopilot/sample-yes.js";
+import { notifySampleSent } from "../notify.js";
 
 /** The queue worker runs in the API process when SALES_AUTOPILOT is on, never under the test runner. */
 export const sendQueueEnabled = (config: { SALES_AUTOPILOT: "on" | "off"; NODE_ENV: string }) => config.SALES_AUTOPILOT === "on" && config.NODE_ENV !== "test";
@@ -72,13 +79,17 @@ const CHANGED = "It changed after it was queued, so it was not sent: read it aga
 export const HELD = "It was taken out of the send queue: a person queues it again";
 const UNCLEAR = "We couldn't confirm it went out: check your Sent folder, then say whether it went";
 export const AUTO_OFF = "Automatic sending was switched off for this venture";
+/** The answer to a yes to the practice sample leaves the queue: the switch went off (or the autopilot, its reply step, or its person changed). */
+export const SAMPLE_YES_OFF = "Sending the sample link by itself was switched off for this venture";
+/** Any reply but the autopilot's answer to a yes to the sample: a person sends it from the Inbox. */
+export const REPLY_NOT_QUEUED = "A reply is sent right away from the Inbox, not from the queue";
 /** What the queue sends: a first message or the one follow-up (a reply is answered from the Inbox). */
 const QUEUED_PURPOSES = ["first_touch", "follow_up"] as const;
 /** One sender's sends in one venture: a lock row per `workspace:venture:sender`, so two API processes never send for them at once. */
 const SENDER_LOCKS = "sales_send_queue_senders";
 
 /** `waits`: how often a send of it was put off because its mailbox was paused by the mail server's answer (not a failed try: `attempts` stays). */
-type QueueEntry = { at: Date; by: string; auto?: boolean; accountId?: string; version: Date; notBefore: Date; attempts: number; waits?: number; lastError?: string };
+type QueueEntry = { at: Date; by: string; auto?: boolean; kind?: typeof SAMPLE_YES; accountId?: string; version: Date; notBefore: Date; attempts: number; waits?: number; lastError?: string };
 const entryOf = (draft: AppDocument): QueueEntry | undefined => (draft.sendQueue && typeof draft.sendQueue === "object" ? draft.sendQueue as QueueEntry : undefined);
 const time = (value: unknown) => (value instanceof Date ? value.getTime() : Date.parse(String(value)));
 const hasEmail = (lead: AppDocument) => Array.isArray(lead.contactRoutes) && lead.contactRoutes.some((route: { kind?: unknown; value?: unknown }) => route?.kind === "email" && typeof route.value === "string" && route.value.trim().length > 0);
@@ -101,15 +112,20 @@ async function nextSlot(ctx: SalesCtx, ventureId: string, now: Date, gapMs: numb
 
 /**
  * Puts a ready email draft in the queue to go from `ctx.actor`'s mailbox. Refuses, with the reason in plain words, what a send would refuse.
- * `gapMs` (tests) fixes the spacing; it defaults to 4 to 10 minutes.
+ * `gapMs` (tests) fixes the spacing; it defaults to 4 to 10 minutes. The autopilot's answer to a creator's yes to their practice sample
+ * (`autoSend` "sample_yes", rule 10) is the one reply it takes: queued by the autopilot alone (`auto`), as the run-as person, while the
+ * venture's switch is on and every check of sampleYesBlocker passes; by email or on Instagram (from the account their message came in on),
+ * `delayMs` (2 to 6 minutes; tests fix it) after now, outside the working window too.
  */
-export async function enqueueDraft(ctx: SalesCtx, env: ChannelEnv, draft: AppDocument, lead: AppDocument, options: { auto?: boolean; accountId?: string; now?: Date; gapMs?: () => number } = {}): Promise<EnqueueResult> {
+export async function enqueueDraft(ctx: SalesCtx, env: ChannelEnv, draft: AppDocument, lead: AppDocument, options: { auto?: boolean; accountId?: string; now?: Date; gapMs?: () => number; delayMs?: () => number } = {}): Promise<EnqueueResult> {
   const now = options.now ?? new Date();
   const refuse = (reason: string): EnqueueResult => ({ queued: false, reason });
-  if (draft.channel !== "email") return refuse(NOT_EMAIL[String(draft.channel)] ?? `${CHANNEL_WORDS[String(draft.channel)] ?? String(draft.channel)} is sent by hand: only emails go out from the send queue`);
-  // The answer to a reply is a draft a person sends from the Inbox, never queued; only first messages and the one follow-up are.
-  if (draft.purpose === "reply") return refuse("A reply is sent right away from the Inbox, not from the queue");
-  if (!(QUEUED_PURPOSES as readonly unknown[]).includes(draft.purpose)) return refuse("Only first messages and follow-ups go out from the send queue: send this one yourself");
+  const sampleYes = draft.purpose === "reply" && draft.autoSend?.kind === SAMPLE_YES;
+  if (draft.channel !== "email" && !(sampleYes && draft.channel === "instagram")) return refuse(NOT_EMAIL[String(draft.channel)] ?? `${CHANNEL_WORDS[String(draft.channel)] ?? String(draft.channel)} is sent by hand: only emails go out from the send queue`);
+  // The answer to a reply is a draft a person sends from the Inbox, never queued; only first messages and the one follow-up are, and the
+  // autopilot's answer to a yes to the practice sample.
+  if (draft.purpose === "reply" && (!sampleYes || !options.auto)) return refuse(REPLY_NOT_QUEUED);
+  if (!sampleYes && !(QUEUED_PURPOSES as readonly unknown[]).includes(draft.purpose)) return refuse("Only first messages and follow-ups go out from the send queue: send this one yourself");
   if (draft.status === "sent") return refuse("This draft was already sent");
   if (draft.status !== "ready") return refuse("Only a draft that passed review (ready) can be queued to send");
   if (draft.sendLock) return refuse("This draft is being sent already, or its last send is unclear: settle that first");
@@ -120,44 +136,86 @@ export async function enqueueDraft(ctx: SalesCtx, env: ChannelEnv, draft: AppDoc
   const ventureId = String(lead.ventureId);
   const play = typeof draft.playId === "string" ? await ctx.db.collection("sales_plays").findOne({ _id: draft.playId, workspaceId: ctx.workspaceId }) : null;
   const ventureSettings = await settingsFor(ctx, ventureId);
+  if (sampleYes) {
+    const autopilot = ventureSettings.autopilot;
+    if (!sampleYesOn(autopilot) || autopilot.runAsUserId !== ctx.actor.id) return refuse(SAMPLE_YES_OFF);
+    const why = await sampleYesBlocker(ctx.db, draft, lead, now);
+    if (why) return refuse(why);
+  }
   const blocker = sendBlocker(draft, lead, play, ventureSettings) ?? footerBlocker(ventureSettings, draft.channel, draft.purpose, lead) ?? await versionBlocker(ctx, draft);
   if (blocker) return refuse(blocker);
+  if (sampleYes && draft.channel === "instagram") return enqueueInstagramYes(ctx, env, draft, lead, now, options.delayMs ?? sampleYesDelayMs);
   if (!hasEmail(lead)) return refuse("This lead has no email address: add one to the lead first");
   // Only an address the app saw on its page, or a person vouched for, goes out from the queue (reach/address-check.ts).
   const unproven = unprovenReason(lead);
   if (unproven) return refuse(unproven);
-  // An address that bounced, was refused or takes no mail is never queued again (mailbox-guard.ts).
-  const badAddress = await addressBlocker(ctx, draft, lead);
+  // The answer to a yes goes to the address that wrote, from the mailbox it came in on, and from no other (sampleYesBlocker made sure both
+  // are on their message).
+  const route = sampleYes ? sampleYesRoute(await sampleYesMessage(ctx.db, draft)) : {};
+  if (sampleYes && (!route.accountId || !route.address)) return refuse("Their email didn't come in on a connected mailbox");
+  // An address that bounced, was refused or takes no mail is never queued again (mailbox-guard.ts); nor answered by itself.
+  const badAddress = sampleYes ? await badAddressFor(ctx, route.address!) : await addressBlocker(ctx, draft, lead);
   if (badAddress) return refuse(badAddress);
   // The mailbox it would go from: the one named, else the outreach pool's pick (pool.ts). Checked now so the person hears at once; the
   // worker picks again when it sends (the pool may have moved on by then).
+  const accountId = sampleYes ? route.accountId : options.accountId;
   let account: AppDocument;
   let poolSize = 1;
   try {
-    if (!options.accountId && !(await usableAccounts(ctx, ventureId, "email")).length) return refuse(NO_MAILBOX);
-    const pick = await pickMailbox(ctx, { ventureId, leadId: String(lead._id), purpose: draft.purpose, accountId: options.accountId, now, cal: calendarOf(await settingsFor(ctx, ventureId)), env });
+    if (!accountId && !(await usableAccounts(ctx, ventureId, "email")).length) return refuse(NO_MAILBOX);
+    const pick = await pickMailbox(ctx, { ventureId, leadId: String(lead._id), purpose: draft.purpose, accountId, now, cal: calendarOf(await settingsFor(ctx, ventureId)), env });
     account = (pick as { account: AppDocument }).account;
     poolSize = pick.pool;
   } catch (error) {
+    // The person it works as can't send from the mailbox their email came in on (another person's, switched off): a person answers.
+    if (sampleYes) return refuse(`It can't go from the mailbox their email came in on (${reasonOf(error).replace(/[.\s]+$/, "")}), so it waits for a person`);
     return refuse(error instanceof AppError && error.status === 404 ? "That mailbox wasn't found: pick another one" : reasonOf(error));
   }
   if (missingSecrets(env, account).length) return refuse(`${String(account.label)} needs to be reconnected: its saved password can't be read. Enter it again in Sales > Channels`);
 
-  // With several mailboxes the sender's emails are spaced by the gap shared between them (each mailbox still keeps the whole gap).
-  const notBefore = await nextSlot(ctx, ventureId, now, Math.max(MIN_SENDER_GAP_MS, Math.round((options.gapMs ?? defaultGapMs)() / Math.max(1, poolSize))));
+  // With several mailboxes the sender's emails are spaced by the gap shared between them (each mailbox still keeps the whole gap). The answer
+  // to a yes to the sample goes a few minutes from now, whatever the hour.
+  const notBefore = sampleYes ? new Date(now.getTime() + (options.delayMs ?? sampleYesDelayMs)()) : await nextSlot(ctx, ventureId, now, Math.max(MIN_SENDER_GAP_MS, Math.round((options.gapMs ?? defaultGapMs)() / Math.max(1, poolSize))));
   // `version` is the `updatedAt` this write sets: anything that changes the draft after it moves `updatedAt` again, and the worker won't send.
-  const entry = { at: now, by: ctx.actor.id, ...(options.auto ? { auto: true } : {}), ...(options.accountId ? { accountId: String(account._id) } : {}), version: now, notBefore, attempts: 0 };
+  const entry: QueueEntry = { at: now, by: ctx.actor.id, ...(options.auto ? { auto: true } : {}), ...(sampleYes ? { kind: SAMPLE_YES } : {}), ...(accountId ? { accountId: String(account._id) } : {}), version: now, notBefore, attempts: 0 };
+  return writeEntry(ctx, draft, ventureId, entry, { account: Boolean(options.accountId) });
+}
+
+/**
+ * The answer to a creator's yes to their practice sample on Instagram (rule 10): it goes from the account their message came in on, to the
+ * conversation linked to the lead there (refused when there is none), `delayMs` from now. Meta's 24 hours are checked when it is sent.
+ */
+async function enqueueInstagramYes(ctx: SalesCtx, env: ChannelEnv, draft: AppDocument, lead: AppDocument, now: Date, delayMs: () => number): Promise<EnqueueResult> {
+  const ventureId = String(lead.ventureId);
+  const their = await ctx.db.collection("sales_activities").findOne({ _id: draft.inReplyTo, workspaceId: ctx.workspaceId, leadId: String(lead._id), direction: "in" }, { projection: { message: 1 } });
+  let account: AppDocument;
+  try {
+    account = await pickSendAccount(ctx, ventureId, "instagram", typeof their?.message?.accountId === "string" ? their.message.accountId : undefined);
+    if (missingSecrets(env, account).length) return { queued: false, reason: `${String(account.label)} needs to be reconnected: its saved token can't be read. Enter it again in Sales > Channels` };
+    await recipientFor(ctx, account, lead, "instagram");
+  } catch (error) {
+    return { queued: false, reason: reasonOf(error) };
+  }
+  const entry: QueueEntry = { at: now, by: ctx.actor.id, auto: true, kind: SAMPLE_YES, accountId: String(account._id), version: now, notBefore: new Date(now.getTime() + delayMs()), attempts: 0 };
+  return writeEntry(ctx, draft, ventureId, entry, { account: true });
+}
+
+/**
+ * Writes the queue entry on the draft while it is still the version read, ready and unqueued. The autopilot (`entry.auto`) queues only a
+ * draft nobody held; a person queueing it lifts the hold in the same write.
+ */
+async function writeEntry(ctx: SalesCtx, draft: AppDocument, ventureId: string, entry: QueueEntry, meta: { account: boolean }): Promise<EnqueueResult> {
+  const auto = Boolean(entry.auto);
   const queued = await atomic(ctx.database, async (session) => {
     const changed = await ctx.db.collection("sales_drafts").updateOne(
-      // The autopilot queues only a draft nobody held; a person queueing it lifts the hold in the same write.
-      { _id: draft._id, workspaceId: ctx.workspaceId, status: "ready", sendLock: null, sendQueue: null, updatedAt: draft.updatedAt, ...(options.auto ? { queueHold: null } : {}) },
-      { $set: { sendQueue: entry, updatedAt: now }, $unset: { queueClaim: "", ...(options.auto ? {} : { queueHold: "" }) } }, { session },
+      { _id: draft._id, workspaceId: ctx.workspaceId, status: "ready", sendLock: null, sendQueue: null, updatedAt: draft.updatedAt, ...(auto ? { queueHold: null } : {}) },
+      { $set: { sendQueue: entry, updatedAt: entry.at }, $unset: { queueClaim: "", ...(auto ? {} : { queueHold: "" }) } }, { session },
     );
     if (!changed.matchedCount) return false;
-    await auditSales(ctx, "sales.draft.queue", "draft", String(draft._id), ventureId, { auto: Boolean(options.auto), account: Boolean(options.accountId) }, session);
+    await auditSales(ctx, "sales.draft.queue", "draft", String(draft._id), ventureId, { auto, account: meta.account, ...(entry.kind ? { kind: entry.kind } : {}) }, session);
     return true;
   });
-  return queued ? { queued: true, notBefore } : refuse("This draft changed while it was being queued: reload it and try again");
+  return queued ? { queued: true, notBefore: entry.notBefore } : { queued: false, reason: "This draft changed while it was being queued: reload it and try again" };
 }
 
 /**
@@ -182,18 +240,20 @@ export async function unqueueDraft(ctx: SalesCtx, draft: AppDocument, now: Date 
  * decision about the message: a person may queue it, and the autopilot may again once switched back on). A draft already locked by a send
  * (`sendLock`) is past the point of no return and is left to that send. One a worker has claimed but not locked yet is taken out all the
  * same: the worker's send claims the draft only while its queue entry is still there, so that send is refused and nothing goes. Each draft
- * taken out is audited with the reason. Returns how many.
+ * taken out is audited with the reason. Returns how many. `kind`: only the cold emails ("cold": the send mode left "automatic"), or only
+ * the answers to a yes to the practice sample ("sample_yes": that switch, or the autopilot's reply step, went off); both when left out.
  */
-export async function dropAutoQueued(scope: { db: AppDb; workspaceId: string }, ventureId: string, reason: string, now: Date = new Date()): Promise<number> {
+export async function dropAutoQueued(scope: { db: AppDb; workspaceId: string }, ventureId: string, reason: string, now: Date = new Date(), kind?: "cold" | typeof SAMPLE_YES): Promise<number> {
   const drafts = scope.db.collection("sales_drafts");
-  const rows = await drafts.find({ workspaceId: scope.workspaceId, ventureId, "sendQueue.auto": true, sendLock: null }, { projection: { sendQueue: 1 } }).toArray();
+  const only = kind === SAMPLE_YES ? { "sendQueue.kind": SAMPLE_YES } : kind === "cold" ? { "sendQueue.kind": { $ne: SAMPLE_YES } } : {};
+  const rows = await drafts.find({ workspaceId: scope.workspaceId, ventureId, "sendQueue.auto": true, sendLock: null, ...only }, { projection: { sendQueue: 1 } }).toArray();
   let dropped = 0;
   for (const row of rows) {
     const entry = entryOf(row)!;
     const changed = await drafts.updateOne({ _id: row._id, "sendQueue.at": entry.at, "sendQueue.auto": true, sendLock: null }, { $unset: { sendQueue: "", queueClaim: "" } });
     if (!changed.modifiedCount) continue;
     dropped++;
-    await audit(scope.db, { workspaceId: scope.workspaceId, actorId: null, channel: "engine", action: "sales.draft.unqueue", objectType: "draft", objectId: String(row._id), ventureId, result: "success", metadata: { reason: reason.slice(0, 200), auto: true, at: now.toISOString() } });
+    await audit(scope.db, { workspaceId: scope.workspaceId, actorId: null, channel: "engine", action: "sales.draft.unqueue", objectType: "draft", objectId: String(row._id), ventureId, result: "success", metadata: { reason: reason.slice(0, 200), auto: true, at: now.toISOString(), ...(entry.kind ? { kind: entry.kind } : {}) } });
   }
   return dropped;
 }
@@ -220,11 +280,11 @@ export function createSendQueue(options: SendQueueOptions): SendQueue {
     return { database, db, actor, via: "app", channel: "engine", workspaceId, settings: new Map() };
   }
 
-  /** "Not sent: email to Acme" to the sender, once per queue entry, with the draft as the link. */
+  /** "Not sent: email to Acme" (or "Instagram message to") to the sender, once per queue entry, with the draft as the link. */
   async function tell(draft: AppDocument, entry: QueueEntry, reason: string, at: Date) {
     const lead = await db.collection("opportunities").findOne({ _id: String(draft.leadId), workspaceId: draft.workspaceId }, { projection: { companyName: 1 } });
     const key = `draft:${String(draft._id)}:queue:${time(entry.at)}:stopped`;
-    const title = `Not sent: email to ${String(lead?.companyName ?? "a lead")}`;
+    const title = `Not sent: ${draft.channel === "instagram" ? "Instagram message" : "email"} to ${String(lead?.companyName ?? "a lead")}`;
     const body = `${reason.replace(/[.\s]+$/, "")}. It is out of the send queue: open the draft to fix it or send it.`;
     // "draft" (not "sales_draft", which only shows while the draft waits for approval) so the notice stays until it is read.
     await db.collection("notification_outbox").updateOne({ idempotencyKey: key }, { $setOnInsert: {
@@ -262,10 +322,13 @@ export function createSendQueue(options: SendQueueOptions): SendQueue {
     return "removed";
   }
 
-  /** The sender's other waiting messages in this venture go no earlier than `notBefore` (after a send, outside hours, the cap reached). */
+  /**
+   * The sender's other waiting messages in this venture go no earlier than `notBefore` (after a send, outside hours, the cap reached). Never an
+   * answer to a yes to the sample: it keeps its own few minutes (only `waitThis` moves it).
+   */
   async function holdSender(draft: AppDocument, entry: QueueEntry, notBefore: Date, others: boolean) {
     await drafts.updateMany(
-      { workspaceId: draft.workspaceId, ventureId: draft.ventureId, "sendQueue.by": entry.by, "sendQueue.notBefore": { $lt: notBefore }, ...(others ? { _id: { $ne: draft._id } } : {}) },
+      { workspaceId: draft.workspaceId, ventureId: draft.ventureId, "sendQueue.by": entry.by, "sendQueue.notBefore": { $lt: notBefore }, "sendQueue.kind": { $ne: SAMPLE_YES }, ...(others ? { _id: { $ne: draft._id } } : {}) },
       { $set: { "sendQueue.notBefore": notBefore } },
     );
   }
@@ -293,11 +356,13 @@ export function createSendQueue(options: SendQueueOptions): SendQueue {
   /**
    * An entry the autopilot queued goes only while the venture still sends automatically as that person: the autopilot on, its send mode
    * "automatic", and the person it works as the entry's sender. Otherwise it leaves the queue without a hold (the setting changed, not a
-   * decision about the message) and without a notice. A person's own entries are never touched by the venture's switch.
+   * decision about the message) and without a notice. A person's own entries are never touched by the venture's switch. An answer to a yes
+   * to the sample needs its own switch instead (sampleYesOn), whatever the send mode.
    */
   async function autoStillOn(draft: AppDocument, entry: QueueEntry): Promise<boolean> {
     if (!entry.auto) return true;
     const autopilot = (await loadSettings(db, String(draft.workspaceId), String(draft.ventureId))).autopilot;
+    if (entry.kind === SAMPLE_YES) return sampleYesOn(autopilot) && autopilot.runAsUserId === entry.by;
     return Boolean(autopilot?.enabled && autopilot.send === "automatic" && autopilot.runAsUserId === entry.by);
   }
 
@@ -317,43 +382,89 @@ export function createSendQueue(options: SendQueueOptions): SendQueue {
     }
   }
 
-  /** One queued draft, claimed: checked, then sent through sendDraftThrough as the sender. */
-  async function attempt(draft: AppDocument, entry: QueueEntry, at: Date, nextAt: Date | undefined): Promise<Outcome> {
+  /**
+   * After the app answered a creator's yes to their practice sample by itself: the draft says so (`autoSend.sentAt`), the person it went
+   * from is told, with the lead, and it is audited. The sample became "shared" when the send was recorded (leads.ts applyActivity).
+   */
+  async function answeredYes(ctx: SalesCtx, draft: AppDocument, entry: QueueEntry, lead: AppDocument, at: Date) {
+    await drafts.updateOne({ _id: draft._id, "autoSend.kind": SAMPLE_YES }, { $set: { "autoSend.sentAt": at } });
+    await notifySampleSent(ctx, lead, draft, entry.by, at);
+    await audit(db, { workspaceId: String(draft.workspaceId), actorId: entry.by, channel: "engine", action: "sales.draft.auto_reply_sent", objectType: "draft", objectId: String(draft._id), ventureId: String(draft.ventureId), result: "success", metadata: { kind: SAMPLE_YES, channel: String(draft.channel), leadId: String(lead._id) } });
+  }
+
+  /**
+   * One queued draft, claimed: checked, then sent through sendDraftThrough as the sender. The answer to a yes to the practice sample
+   * (`kind` "sample_yes", rule 10) keeps its own times (no working window, a minute after the sender's last message at least, never moved by
+   * the cold emails' spacing), has every check of sampleYesBlocker run again, and leaves the queue for a person on anything that would make
+   * a cold email wait (the lead's address not proven yet).
+   */
+  async function attempt(draft: AppDocument, entry: QueueEntry, at: Date, nextAt: Date | undefined, lastSentAt?: Date): Promise<Outcome> {
     const workspaceId = String(draft.workspaceId);
     const ventureId = String(draft.ventureId);
-    if (!await autoStillOn(draft, entry)) return remove(draft, entry, AUTO_OFF, at, false, false);
+    const sampleYes = entry.kind === SAMPLE_YES;
+    if (!await autoStillOn(draft, entry)) return remove(draft, entry, sampleYes ? SAMPLE_YES_OFF : AUTO_OFF, at, false, false);
     const ctx = await senderCtx(workspaceId, entry.by);
     if (typeof ctx === "string") return remove(draft, entry, ctx, at);
     const cal = calendarOf(await settingsFor(ctx, ventureId));
-    // Outside working hours (the venture's days and blackout dates changed, or the worker was late): it waits for the next window.
-    const window = inWorkingWindow(at, cal);
-    if (window.getTime() > at.getTime()) { await holdSender(draft, entry, window, false); return "waiting"; }
-    // This sender's last send in this venture (by any API process) was less than the gap ago: it waits for its turn.
-    if (nextAt && nextAt.getTime() > at.getTime()) { await holdSender(draft, entry, inWorkingWindow(nextAt, cal), false); return "waiting"; }
+    /** When something it waits for ends: moved into the working window, except for the answer to a yes to the sample. */
+    const fit = (date: Date) => (sampleYes ? date : inWorkingWindow(date, cal));
+    if (sampleYes) {
+      // One of the sender's messages in this venture went less than a minute ago (by any API process): it waits that long.
+      if (lastSentAt && at.getTime() - lastSentAt.getTime() < MIN_SENDER_GAP_MS) { await waitThis(draft, entry, new Date(lastSentAt.getTime() + MIN_SENDER_GAP_MS)); return "waiting"; }
+    } else {
+      // Outside working hours (the venture's days and blackout dates changed, or the worker was late): it waits for the next window.
+      const window = inWorkingWindow(at, cal);
+      if (window.getTime() > at.getTime()) { await holdSender(draft, entry, window, false); return "waiting"; }
+      // This sender's last send in this venture (by any API process) was less than the gap ago: it waits for its turn.
+      if (nextAt && nextAt.getTime() > at.getTime()) { await holdSender(draft, entry, inWorkingWindow(nextAt, cal), false); return "waiting"; }
+    }
     let lead: AppDocument;
     try { lead = await loadLead(ctx, String(draft.leadId)); }
     catch { return remove(draft, entry, "The lead was deleted, or the sender can no longer open it", at); }
     if (time(draft.updatedAt) !== time(entry.version)) return remove(draft, entry, CHANGED, at);
+    if (sampleYes) {
+      // Every check made before it was queued, again on the records as they are now (a new message from them, the sample's state, ...).
+      const why = await sampleYesBlocker(db, draft, lead, at);
+      if (why) return remove(draft, entry, `${why}, so it waits for you`, at);
+    }
     // The venture has no postal address yet, or the lead's address isn't proven yet (docs/sales-channels.md 3d, 3e): it waits in the queue,
     // looked at again every hour, with the reason shown; it isn't dropped (a person sets the address or vouches for the email meanwhile).
     const notYet = footerBlocker(await settingsFor(ctx, ventureId), draft.channel, draft.purpose, lead) ?? (draft.channel === "email" ? unprovenReason(lead) : undefined);
+    if (notYet && sampleYes) return remove(draft, entry, notYet, at);
     if (notYet) { await waitThis(draft, entry, inWorkingWindow(new Date(at.getTime() + NOT_YET_WAIT_MS), cal), notYet); return "waiting"; }
     // The mailbox it goes from (pool.ts): the one named when it was queued, the lead's own mailbox, else the pool's best one now. A paused
     // or full mailbox, or one whose turn hasn't come, makes it wait: only this email when it keeps its mailbox, else the sender's emails.
-    let pick: Awaited<ReturnType<typeof pickMailbox>>;
-    try { pick = await pickMailbox(ctx, { ventureId, leadId: String(lead._id), purpose: draft.purpose, accountId: entry.accountId, now: at, cal, queue: true, auto: Boolean(entry.auto), env }); }
-    catch (error) { return remove(draft, entry, reasonOf(error), at); }
-    if ("wait" in pick) {
-      const until = inWorkingWindow(pick.why === "records" ? new Date(at.getTime() + DNS_RECHECK_MS) : pick.wait, cal);
-      if (pick.sticky) await waitThis(draft, entry, until); else await holdSender(draft, entry, until, false);
-      // Nobody reads an automatic email before it goes, so it only goes from a domain that publishes SPF and DMARC records.
-      if (pick.why === "records" && pick.account) await tellSender(draft, entry, String(pick.account._id), `mailbox:${String(pick.account._id)}:records:${localDay(at, cal)}`, "Automatic sending is waiting", `${pick.problem ?? "The sending domain lacks a record"}. Until then nothing is sent without a person's approval; approved emails still go.`, at);
-      return "waiting";
-    }
-    const mailbox = pick.account;
-    {
+    // An Instagram answer (to a yes to the sample) goes from the account named in the entry, the one their message came in on.
+    let mailbox: AppDocument | undefined;
+    let poolSize = 1;
+    let rotation = false;
+    /** The answer to a yes: the address that wrote (never another of the lead's addresses). */
+    let answerTo: string | undefined;
+    if (draft.channel === "email") {
+      if (sampleYes) {
+        // Only from the mailbox their email came in on (the one the entry names), to the address that wrote.
+        const route = sampleYesRoute(await sampleYesMessage(db, draft));
+        if (!route.address || !route.accountId || route.accountId !== entry.accountId) return remove(draft, entry, "It can't go from the mailbox their email came in on, so it waits for you", at);
+        answerTo = route.address;
+        // An address that bounced, was refused or takes no mail gets no answer by itself either.
+        const bad = await badAddressFor(ctx, answerTo);
+        if (bad) return remove(draft, entry, bad, at);
+      }
+      let pick: Awaited<ReturnType<typeof pickMailbox>>;
+      try { pick = await pickMailbox(ctx, { ventureId, leadId: String(lead._id), purpose: draft.purpose, accountId: entry.accountId, now: at, cal, queue: true, auto: Boolean(entry.auto), env }); }
+      catch (error) { return remove(draft, entry, reasonOf(error), at); }
+      if ("wait" in pick) {
+        const until = fit(pick.why === "records" ? new Date(at.getTime() + DNS_RECHECK_MS) : pick.wait);
+        if (pick.sticky || sampleYes) await waitThis(draft, entry, until); else await holdSender(draft, entry, until, false);
+        // Nobody reads an automatic email before it goes, so it only goes from a domain that publishes SPF and DMARC records.
+        if (pick.why === "records" && pick.account) await tellSender(draft, entry, String(pick.account._id), `mailbox:${String(pick.account._id)}:records:${localDay(at, cal)}`, "Automatic sending is waiting", `${pick.problem ?? "The sending domain lacks a record"}. Until then nothing is sent without a person's approval; approved emails still go.`, at);
+        return "waiting";
+      }
+      mailbox = pick.account;
+      poolSize = pick.pool;
+      rotation = pick.how === "rotation";
       // The lead's domain takes no mail at all: sending would only bounce.
-      const to = emailOf(lead);
+      const to = answerTo ?? emailOf(lead);
       if (to && !await canReceiveMail(to)) {
         await noteBadAddress(db, { workspaceId, email: to, kind: "no_mail_server", reason: "Its domain has no mail server", leadId: String(lead._id), accountId: String(mailbox._id), at });
         return remove(draft, entry, `${to} can't receive mail (its domain has no mail server): put another address on the lead`, at);
@@ -364,7 +475,10 @@ export function createSendQueue(options: SendQueueOptions): SendQueue {
     const started = Date.now();
     const line = (outcome: string) => log({ level: "info", event: "sales.send_queue.send", draftId: String(draft._id), ventureId, attempt: entry.attempts + 1, outcome, ms: Date.now() - started });
     try {
-      const result = await sendDraftThrough(ctx, env, draft, lead, { requestId, expectedUpdatedAt: new Date(time(entry.version)).toISOString(), queueEntry: entry.at, accountId: String(mailbox._id) });
+      // The answer to a yes: every check of sampleYesBlocker once more under the send's claims, right before it goes (a message that came in
+      // while the mailbox or the lead's domain was looked up).
+      const recheck = sampleYes ? async (claimed: AppDocument, fresh: AppDocument) => { const why = await sampleYesBlocker(db, claimed, fresh, at); return why ? `${why}, so it waits for you` : undefined; } : undefined;
+      const result = await sendDraftThrough(ctx, env, draft, lead, { requestId, expectedUpdatedAt: new Date(time(entry.version)).toISOString(), queueEntry: entry.at, accountId: mailbox ? String(mailbox._id) : entry.accountId, answerTo, recheck });
       if (result.outcome === "uncertain") {
         // dispatch.ts took it out of the queue; the person says whether it went (It went out / It didn't go).
         line("uncertain");
@@ -374,41 +488,54 @@ export function createSendQueue(options: SendQueueOptions): SendQueue {
         return "uncertain";
       }
       line("sent");
-      // Each mailbox keeps the whole gap (4 to 10 minutes) to its next email; with several mailboxes in the pool, the sender's next email
-      // may go sooner, from another one.
-      const gapMs = gap();
-      const next = inWorkingWindow(new Date(at.getTime() + Math.max(MIN_SENDER_GAP_MS, Math.round(gapMs / Math.max(1, pick.pool)))), cal);
-      await db.collection(SENDER_LOCKS).updateOne({ _id: senderKey(draft, entry) as never }, { $set: { lastSentAt: at, nextAt: next } });
-      // The mailbox's own turn is the bare gap: another venture it sends for has its own working days.
-      await spaceMailbox(db, String(mailbox._id), new Date(at.getTime() + gapMs));
-      await holdSender(draft, entry, next, true);
+      if (sampleYes) {
+        // An answer doesn't move the cold emails' spacing (nor the mailbox's turn): only the sender's last send.
+        await db.collection(SENDER_LOCKS).updateOne({ _id: senderKey(draft, entry) as never }, { $set: { lastSentAt: at } });
+        await answeredYes(ctx, draft, entry, lead, at);
+      } else {
+        // Each mailbox keeps the whole gap (4 to 10 minutes) to its next email; with several mailboxes in the pool, the sender's next email
+        // may go sooner, from another one.
+        const gapMs = gap();
+        const next = inWorkingWindow(new Date(at.getTime() + Math.max(MIN_SENDER_GAP_MS, Math.round(gapMs / Math.max(1, poolSize)))), cal);
+        await db.collection(SENDER_LOCKS).updateOne({ _id: senderKey(draft, entry) as never }, { $set: { lastSentAt: at, nextAt: next } });
+        // The mailbox's own turn is the bare gap: another venture it sends for has its own working days.
+        await spaceMailbox(db, String(mailbox!._id), new Date(at.getTime() + gapMs));
+        await holdSender(draft, entry, next, true);
+      }
       const day = localDay(at, cal);
       // The day's `sent` (autopilot/days.ts keeps the same row shape, with $inc so no count is lost).
       await db.collection("sales_autopilot_days").updateOne({ _id: `${ventureId}:${day}` as never }, { $inc: { sent: 1 }, $set: { updatedAt: new Date() }, $setOnInsert: { workspaceId, ventureId, day } }, { upsert: true }).catch(() => undefined);
       return "sent";
     } catch (error) {
       if (error instanceof SendCapReached) {
-        // Not an error: the day's emails are used up, so it (and the sender's others) wait for the next working day.
+        // Not an error: the day's emails are used up, so it (and the sender's others) wait for the next working day. The answer to a yes to
+        // the sample waits alone, for the next day's morning (any day).
         line("cap_reached");
-        await holdSender(draft, entry, localMoment(nextWorkingDate(localDay(at, cal), cal), WORK_START_HOUR, 0, cal), false);
+        if (sampleYes) await waitThis(draft, entry, localMoment(shiftDate(localDay(at, cal), 1), WORK_START_HOUR, 0, cal), error.message);
+        else await holdSender(draft, entry, localMoment(nextWorkingDate(localDay(at, cal), cal), WORK_START_HOUR, 0, cal), false);
         return "waiting";
       }
       // What the mail server said decides what happens to the mailbox (mailbox-guard.ts). In each case this email stays queued, untried.
       const kind = error instanceof SendFailed ? error.kind : undefined;
       // A refused password is never about the email. "Slow down" or a block usually isn't either, but an email that alone keeps getting
       // that answer (the others go) has used its waits: from then on the answer is its own failed try, below.
-      const pauses = kind === "password" || ((kind === "slow_down" || kind === "blocked") && (entry.waits ?? 0) < MAX_WAITS);
-      if (pauses) {
+      const pauses = Boolean(mailbox) && (kind === "password" || ((kind === "slow_down" || kind === "blocked") && (entry.waits ?? 0) < MAX_WAITS));
+      if (pauses && mailbox) {
         line(kind!);
         const until = kind === "password" ? new Date(at.getTime() + PASSWORD_PAUSE_MS) : kind === "slow_down" ? new Date(at.getTime() + SLOW_DOWN_PAUSE_MS) : localMoment(nextWorkingDate(localDay(at, cal), cal), WORK_START_HOUR, 0, cal);
         const reason = kind === "password" ? "The mailbox refused its password: enter it again in Sales > Channels" : kind === "slow_down" ? "The mail server asked to slow down" : "The mail server limited or blocked sending from this mailbox";
         await pauseMailbox(db, mailbox, { kind: kind as "password" | "slow_down" | "blocked", reason, until }, at);
-        const resume = inWorkingWindow(until, cal);
+        const resume = fit(until);
+        if (sampleYes) {
+          // Only this answer waits for its mailbox (the one the creator wrote to).
+          await drafts.updateOne({ _id: draft._id, "sendQueue.at": entry.at }, { $inc: { "sendQueue.waits": 1 }, $set: { "sendQueue.notBefore": new Date(resume.getTime() + 1_000) } });
+          return "waiting";
+        }
         // With other mailboxes in the pool the sender's emails go on from them: a rotated email tries again in a minute (from another
         // mailbox); one that keeps this mailbox (the lead's own, or the one a person named) waits for it alone. With one mailbox, everything
         // the sender queued waits.
-        const others = pick.pool > 1;
-        const rotates = others && pick.how === "rotation";
+        const others = poolSize > 1;
+        const rotates = others && rotation;
         if (!others) await holdSender(draft, entry, resume, false);
         // Nothing went out: it keeps its tries, and its next send is a new request (not a replay of this answer). After a "slow down" or a
         // block it goes to the back of the sender's line, so the other emails show whether the answer was about the mailbox or about this one.
@@ -428,10 +555,10 @@ export function createSendQueue(options: SendQueueOptions): SendQueue {
       const message = error instanceof AppError ? error.message : "The send failed";
       // A rotated email's failure may be its mailbox's (its server unreachable, the sender refused): that mailbox rests, so the next emails,
       // and this one's next try in a minute, go from another. One that keeps its mailbox tries it again later.
-      const rotates = pick.pool > 1 && pick.how === "rotation";
-      if (rotates) await spaceMailbox(db, String(mailbox._id), new Date(at.getTime() + FAILED_MAILBOX_REST_MS));
+      const rotates = poolSize > 1 && rotation;
+      if (rotates && mailbox) await spaceMailbox(db, String(mailbox._id), new Date(at.getTime() + FAILED_MAILBOX_REST_MS));
       if (attempts >= MAX_ATTEMPTS) return remove(draft, entry, `It didn't go after ${attempts} tries: ${message}`, at);
-      await drafts.updateOne({ _id: draft._id, "sendQueue.at": entry.at }, { $set: { "sendQueue.attempts": attempts, "sendQueue.lastError": message.slice(0, 300), "sendQueue.notBefore": inWorkingWindow(new Date(at.getTime() + (rotates ? 60_000 : RETRY_MS)), cal) } });
+      await drafts.updateOne({ _id: draft._id, "sendQueue.at": entry.at }, { $set: { "sendQueue.attempts": attempts, "sendQueue.lastError": message.slice(0, 300), "sendQueue.notBefore": fit(new Date(at.getTime() + (rotates ? 60_000 : RETRY_MS))) } });
       return "retry";
     }
   }
@@ -451,7 +578,7 @@ export function createSendQueue(options: SendQueueOptions): SendQueue {
         { $set: { queueClaim: { by: workerId, until: new Date(at.getTime() + CLAIM_MS) } } }, { returnDocument: "after" },
       );
       if (!claimed) return "skipped";
-      try { return await attempt(claimed, entryOf(claimed)!, at, sender.nextAt instanceof Date ? sender.nextAt : undefined); }
+      try { return await attempt(claimed, entryOf(claimed)!, at, sender.nextAt instanceof Date ? sender.nextAt : undefined, sender.lastSentAt instanceof Date ? sender.lastSentAt : undefined); }
       finally { await drafts.updateOne({ _id: found._id, "queueClaim.by": workerId }, { $unset: { queueClaim: "" } }).catch(() => undefined); }
     } finally {
       await db.collection(SENDER_LOCKS).updateOne({ _id: key as never, workerId }, { $set: { busyUntil: new Date(0) } }).catch(() => undefined);

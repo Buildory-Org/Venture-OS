@@ -79,5 +79,18 @@ export function strictLinkProblem(raw: string, allowWaLastLine: boolean, allowed
   return `The message names a web address or an email address (${found[0]}): mail turns it into a link. Messages carry none, except one wa.me line at the end of an email.`;
 }
 
+/**
+ * For the one answer the app sends by itself (a creator's clear yes to their practice sample, docs/sales-autopilot.md rule 10): why the text
+ * doesn't carry exactly that sample's link once and nothing else that reads as a link (not even a wa.me line), or undefined when it does.
+ */
+export function onlySampleLinkProblem(raw: string, sampleLink: string): string | undefined {
+  const text = raw.normalize("NFKC");
+  const found = (text.match(LINKISH) ?? []).map((link) => link.replace(/[.,;:!?]+$/, ""));
+  const samples = found.filter((link) => allowedLink(link, [sampleLink]));
+  if (samples.length !== found.length || linkTokens(text).some((link) => !allowedLink(link, [sampleLink]))) return "It carries a link other than the practice sample's";
+  if (samples.length !== 1) return samples.length ? "It carries the practice sample's link more than once" : "It doesn't carry the practice sample's link";
+  return undefined;
+}
+
 /** A price or an amount in a message's text: first messages and follow-ups carry none (it is said on the call). Not "pounds" (a weight, to a fitness coach). */
 export const PRICE_IN_TEXT = /(?:₹|\$|€|£)\s?\d|\b(?:rs\.?|inr|usd|cad|eur|gbp)\s?\d|\b\d[\d,.]*\s?(?:rupees|lakhs?|lacs?|crores?|dollars?|bucks|usd|cad|euros?|eur|gbp|inr)\b/i;

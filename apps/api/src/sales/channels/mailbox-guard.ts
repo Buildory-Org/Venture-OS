@@ -15,6 +15,7 @@
 // Each pause is audited and told to the mailbox's owner once, in plain words. Nothing here sends anything.
 import { Resolver } from "node:dns/promises";
 import { randomUUID } from "node:crypto";
+import { SAMPLE_YES } from "@venture-studio/contracts";
 import { audit } from "../../audit.js";
 import type { AppDb, AppDocument } from "../../db.js";
 import type { SalesCtx } from "../ctx.js";
@@ -189,7 +190,20 @@ const firstEmail = (lead: AppDocument): string | undefined => {
 export async function addressBlocker(ctx: Pick<SalesCtx, "db" | "workspaceId">, message: AppDocument | { channel: unknown; purpose: unknown }, lead: AppDocument): Promise<string | undefined> {
   const { channel, purpose } = message as { channel?: unknown; purpose?: unknown };
   if (channel !== "email" || !isCold(purpose)) return undefined;
-  const email = normalizeEmail(firstEmail(lead) ?? "");
+  return badAddressOf(ctx, lead);
+}
+
+/**
+ * Why nothing should be mailed to the lead's address (it bounced, was refused or takes no mail), or undefined: addressBlocker for cold email,
+ * and the send queue for the one answer it sends by itself (a yes to the practice sample, docs/sales-autopilot.md rule 10).
+ */
+export async function badAddressOf(ctx: Pick<SalesCtx, "db" | "workspaceId">, lead: AppDocument): Promise<string | undefined> {
+  return badAddressFor(ctx, firstEmail(lead) ?? "");
+}
+
+/** The same for one address (the answer to a yes goes to the address that wrote, which may not be the lead's first one). */
+export async function badAddressFor(ctx: Pick<SalesCtx, "db" | "workspaceId">, address: string): Promise<string | undefined> {
+  const email = normalizeEmail(address);
   if (!email) return undefined;
   const row = await ctx.db.collection(BAD_ADDRESSES).findOne({ _id: badId(ctx.workspaceId, email) as never });
   return row ? badAddressWords(row) : undefined;
@@ -249,7 +263,8 @@ export async function clearPause(db: AppDb, account: AppDocument, kind: PauseKin
   if (!cleared.modifiedCount) return false;
   const ventureIds = Array.isArray(account.ventureIds) ? account.ventureIds.map(String) : [];
   if (typeof account.ownerUserId === "string" && ventureIds.length) {
-    await db.collection("sales_drafts").updateMany({ workspaceId: String(account.workspaceId), ventureId: { $in: ventureIds }, "sendQueue.by": account.ownerUserId, "sendQueue.notBefore": { $gt: now }, sendLock: null }, { $set: { "sendQueue.notBefore": now } });
+    // Not an answer to a yes to the practice sample: it keeps its own few minutes (docs/sales-autopilot.md rule 10).
+    await db.collection("sales_drafts").updateMany({ workspaceId: String(account.workspaceId), ventureId: { $in: ventureIds }, "sendQueue.by": account.ownerUserId, "sendQueue.notBefore": { $gt: now }, "sendQueue.kind": { $ne: SAMPLE_YES }, sendLock: null }, { $set: { "sendQueue.notBefore": now } });
   }
   return true;
 }

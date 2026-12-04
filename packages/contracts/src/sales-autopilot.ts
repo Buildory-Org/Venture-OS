@@ -39,22 +39,50 @@ export const autopilotSettingsSchema = z.object({
   followUps: z.boolean().default(true),
   replies: z.boolean().default(true),
   send: z.enum(AUTOPILOT_SEND_MODES).default("by_hand"),
+  /**
+   * The one reply the app answers by itself (docs/sales-autopilot.md rule 10): when a creator clearly says yes to their practice sample, the
+   * answer that carries its link goes from the run-as person's mailbox (or the venture's Instagram account) a few minutes later, after the
+   * separate check. Only the run-as person switches it on. It needs the autopilot on with its `replies` and `review` steps (sampleYesOn); it
+   * doesn't depend on `send`.
+   */
+  sampleOnYes: z.boolean().default(false),
   /** Leads Claude works on in a day (judging and writing): the spend cap. */
   dailyLeadLimit: z.number().int().min(1).max(200).default(25),
 });
 export type AutopilotSettings = z.infer<typeof autopilotSettingsSchema>;
 export type AutopilotSettingsInput = z.input<typeof autopilotSettingsSchema>;
 
+/** The one kind of reply the app sends by itself: the practice sample's link to a creator who clearly said yes to it. */
+export const SAMPLE_YES = "sample_yes" as const;
+
+/**
+ * The venture answers a creator's yes to their practice sample by itself (docs/sales-autopilot.md rule 10): the autopilot on, its reply step
+ * and its separate review on (the answer goes out unread, so only the autopilot's own check may pass it), and the switch on. The API and
+ * the web both use this one rule.
+ */
+export const sampleYesOn = (autopilot: Pick<AutopilotSettings, "enabled" | "replies" | "review" | "sampleOnYes"> | null | undefined): boolean =>
+  Boolean(autopilot?.enabled && autopilot.replies && autopilot.review && autopilot.sampleOnYes);
+
 /**
  * A ready draft waiting in the send queue. `by` is the person whose mailbox it goes from and who is recorded as the sender: the one who
  * tapped "Approve and send", or under the "automatic" mode the person the autopilot works as (`auto`). `version` is the draft's `updatedAt`
- * when it was queued: a draft that changed since is taken out of the queue, never sent. `notBefore` spaces the sends.
+ * when it was queued: a draft that changed since is taken out of the queue, never sent. `notBefore` spaces the sends. `kind` "sample_yes":
+ * the answer that gives a creator their practice sample's link (`autoSend` on the draft), any day and hour, 2 to 6 minutes after it was
+ * queued; `accountId` is then the account it answers from (for Instagram, the account their message came in on).
  */
 export const draftSendQueueSchema = z.object({
-  at: isoDateSchema, by: idSchema, auto: z.boolean().optional(), accountId: idSchema.optional(), version: isoDateSchema, notBefore: isoDateSchema,
+  at: isoDateSchema, by: idSchema, auto: z.boolean().optional(), kind: z.enum([SAMPLE_YES]).optional(), accountId: idSchema.optional(), version: isoDateSchema, notBefore: isoDateSchema,
   attempts: z.number().int().nonnegative().default(0), lastError: z.string().max(300).optional(),
 });
 export type DraftSendQueue = z.infer<typeof draftSendQueueSchema>;
+
+/**
+ * Set by the server only (the autopilot's reply step), never through the API or the connector: this reply answers a creator's clear yes
+ * to their practice sample (`activityId`, their message) and may go out by itself once it passed the separate check unchanged.
+ * `sessionId`: the writer's session (any edit gives the draft another one, or takes `autoSend` off). `sentAt`: the app sent it by itself.
+ */
+export const draftAutoSendSchema = z.object({ kind: z.literal(SAMPLE_YES), activityId: idSchema, at: isoDateSchema, sessionId: z.string().max(200).optional(), sentAt: isoDateSchema.optional() });
+export type DraftAutoSend = z.infer<typeof draftAutoSendSchema>;
 
 // ---- Approving and queueing several drafts at once (POST /v1/sales/drafts/batch): a person only, never Claude.
 /**

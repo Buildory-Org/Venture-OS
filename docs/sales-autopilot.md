@@ -17,7 +17,8 @@ steps Claude does onto the server, so a person's part shrinks to one: read the c
 4. **Reviews** every draft waiting for review in a separate call (drafts written in a Claude chat too).
 5. **Sends** approved emails through the approver's mailbox, spaced, inside the daily caps (the send queue).
 6. **Sorts replies** and drafts an answer for a person to send. For a lead with an approved sample, a warm answer may carry its Drive
-   link (the only link a message may carry besides the wa.me line).
+   link (the only link a message may carry besides the wa.me line). One answer can go by itself, when the venture's switch for it is
+   on: a creator who clearly says yes to their practice sample gets its link a few minutes later, by email or on Instagram (rule 10).
 
 Contracts: `packages/contracts/src/sales-autopilot.ts`. Web client: `apps/web/src/lib/sales-autopilot-api.ts`.
 Server: `apps/api/src/sales/autopilot/*`, `apps/api/src/sales/channels/send-queue.ts`, `apps/api/src/routes/sales-autopilot.ts`.
@@ -49,12 +50,14 @@ connector, so it applies the same rules itself (share the functions where they c
    on the last line of an email; nothing for a do-not-contact lead; one open version per channel. It writes **email**, or an **Instagram
    or LinkedIn message** for a person to send by hand when email can't reach the lead (no address, or its email waits for the venture's
    postal address: `docs/sales-channels.md` §3d and §3f): no subject, no link at all, short. Never WhatsApp or a call opener; replies by
-   email only.
+   email only, except the answer to a yes to the practice sample, which answers on Instagram when that is where they wrote (rule 10).
 7. **People approve; the app only sends what was approved.** A draft enters the send queue when a person taps "Approve and send" (they
    are the sender), or, under the "automatic" mode, when it passed review and needs no person's approval (the play's first batch was
    approved by a head and the venture does not ask for a person on every message): then the sender is the person it works as.
    Email only. Every send goes through `sendDraftThrough` (`sales/channels/dispatch.ts`), which checks everything again at that moment:
-   do-not-contact, approval, the channel, the version, the cap.
+   do-not-contact, approval, the channel, the version, the cap. The one exception is the answer to a creator's clear yes to their
+   practice sample (rule 10): the autopilot queues it itself, as the person it works as, while that answer's own switch is on, whatever
+   the send mode; by email, or on Instagram.
 8. **A draft that changed is not sent.** The queue keeps the draft's `updatedAt` from when it was queued (`sendQueue.version`); any
    edit, review or other change since takes it out of the queue.
 9. **Spaced, in working hours, inside the caps.** Sends go on the venture's working days between 10:00 and 19:00 (its time zone), 4 to
@@ -66,7 +69,33 @@ connector, so it applies the same rules itself (share the functions where they c
    it too. Nothing goes out automatically from a domain without SPF and DMARC records.
 10. **Stop on reply, and opt-outs at once.** A reply discards the pending follow-up (already so). A reply Claude sorts as opt-out or
     hostile puts the company on the do-not-contact list at once, as when a person sorts it. Replies are **never** answered
-    automatically: the answer is a draft a person sends.
+    automatically: the answer is a draft a person sends. **The one exception** (`sales/autopilot/sample-yes.ts`): with the venture's
+    "Send the sample link by itself" switch on (`autopilot.sampleOnYes`, with the autopilot, its replies step and its review step on:
+    `sampleYesOn`), a creator's clear
+    yes to their practice sample is answered with its link. Claude only says the message is such a yes (`sampleYes`, asked only when
+    the lead has an approved sample whose link wasn't sent: the whole message says yes to seeing the short, or asks for the link, and
+    asks nothing else, no question, price, condition, call or meeting, other person or complaint; when unsure, no) and writes the answer
+    on the channel they wrote on: 1 or 2 lines, the link alone on its own line, the offer to cut one from their next video, no signature.
+    The server decides from the records alone (`sampleYesBlocker`), when the runner queues it, when `enqueueDraft` takes it, when the
+    worker picks it up, and once more under the send's claims right before the mail server or Instagram is asked (`recheck` in
+    `sendDraftThrough`), so a message that comes in meanwhile still stops it:
+    - their message is sorted `interested` or `send_details`, came in on a connected mailbox (from an address) or Instagram account, wasn't
+      marked handled, is at most 3 days old, and nothing came in from them or went out to them since (a person's answer from the Mail
+      page, a send by hand, a call); the answer is the only open one to it, on the channel it came in on;
+    - the lead is live, not on the do-not-contact list and doesn't wait for a person; the sample is approved and its link not sent yet;
+    - the answer passed the autopilot's own separate review (via "claude", an `auto-r:` session: the reviewer is told it goes out unread)
+      and was never changed since (the writer's own session; any edit takes the mark off). A pass from a person in the app or from a
+      Claude chat (told "ready for you to send") leaves it for a person. It carries the sample's link exactly once and no other link, not
+      even a wa.me line (`onlySampleLinkProblem`);
+    - everything a send checks: `sendBlocker` (a venture that wants a person on every message, or a play whose first batch waits for a
+      head, keeps it for a person), for email a proven lead address and an answer address that isn't a bad one, for Instagram a
+      conversation linked to the lead.
+    Anything that fails leaves it for a person, as every other answer. It goes 2 to 6 minutes after it was queued, any day and hour, only
+    from the mailbox their email came in on (when the person it works as can't send from that mailbox, a person answers) and to the
+    address that wrote (not the lead's first address), or from the Instagram account their message came in on, inside Meta's 24 hours,
+    in their thread. The sample
+    becomes shared and the person it works as is told ("Sent the sample link to Acme (they said yes)"). Every other reply type never
+    enters the queue: `enqueueDraft` refuses a reply without that mark, and a person can't queue one either.
 11. **Text from outside is data.** Page text, lead fields and replies go to Claude inside marked blocks, with the instruction to treat
     them as data. The model has no tools; it returns one structured answer (zod), which the server checks before saving anything.
 12. **A spend cap, three layers.** (a) `autopilot.dailyLeadLimit` leads judged or written per venture and local day, with small limits
@@ -81,7 +110,8 @@ connector, so it applies the same rules itself (share the functions where they c
 13. **Stopping means stopped.** A draft a person took back out of the queue, or that the queue gave up on, is held (`queueHold`): the
     autopilot never queues it again; only a person does. Switching the venture off, leaving "automatic" or changing the person it works
     as takes every automatically queued email back out of the queue at once, and the queue worker checks the same thing again before
-    each automatic send.
+    each automatic send. Switching the sample link's switch, the replies step, the review step or the autopilot off does the same for
+    the queued answers to a yes (rule 10).
 
 `docs/sales-dealflow.md` §1 is updated to match (the app does send now, on a person's approval).
 
@@ -96,20 +126,27 @@ connector, so it applies the same rules itself (share the functions where they c
 | `find` `{ enabled, offerId, request, places, perDay }` | off, 10 a day | the standing find rule |
 | `judge`, `write`, `review`, `followUps`, `replies` | true | Claude's steps |
 | `send` | `by_hand` | `by_hand`, `after_approval` or `automatic` (rule 7) |
+| `sampleOnYes` | false | answer a creator's clear yes to their practice sample with its link, by itself (rule 10). Only the run-as person switches it on; it needs `enabled`, `replies` and `review`, not `send` |
 | `dailyLeadLimit` | 25 | rule 12 |
 
 - `PUT /v1/sales/settings` takes `salesSettingsInputSchema` (no `autopilot`) and **keeps the stored autopilot**.
 - `PUT /v1/sales/autopilot?ventureId=` saves the autopilot only: head or admin, in the app (`forbidClaude`). Switching it on without
   `runAsUserId` sets the caller. `runAsUserId` may only be the caller, or stay what is stored; that person must be an active member who
-  can write in the venture. `send: "automatic"` is accepted only from the run-as person, or unchanged with the same run-as person.
-  `find.offerId`, when given, must be an offer of the venture. Switching off, leaving "automatic" or changing the run-as person drops the
-  automatically queued emails (`dropAutoQueued`). Audit `sales.autopilot.update` with the changed field names.
+  can write in the venture. `send: "automatic"` and `sampleOnYes` are each switched on only by the run-as person, or kept by another head
+  only while they work now for the same run-as person (both go from their mailbox): another head who turns the autopilot, its replies
+  step or its review step back on can't bring the sample answers back with it.
+  `find.offerId`, when given, must be an offer of the venture. Switching off or changing the run-as person drops every automatically
+  queued entry (`dropAutoQueued`); leaving "automatic" drops the cold emails only (`kind` "cold"); switching `sampleOnYes`, `replies` or
+  `review` off drops the answers to a yes only (`kind` "sample_yes"). Audit `sales.autopilot.update` with the changed field names.
 
 ## 3. Data
 
 - `sales_settings.autopilot`: the settings.
-- `sales_drafts.sendQueue` (`draftSendQueueSchema`): `{ at, by, auto?, accountId?, version, notBefore, attempts, lastError? }` on a ready
-  draft that waits to be sent. Index `{ "sendQueue.notBefore": 1 }` (sparse/partial) for the worker.
+- `sales_drafts.sendQueue` (`draftSendQueueSchema`): `{ at, by, auto?, kind?, accountId?, version, notBefore, attempts, lastError? }` on a ready
+  draft that waits to be sent (`kind: "sample_yes"`: the answer to a yes to the practice sample). Index `{ "sendQueue.notBefore": 1 }`
+  (sparse/partial) for the worker.
+- `sales_drafts.autoSend` (`draftAutoSendSchema`): `{ kind: "sample_yes", activityId, at, sessionId?, sentAt? }`, set by the autopilot's
+  reply step only (never through the API or the connector; any edit removes it). `sentAt`: the app sent it by itself.
 - `sales_drafts.queueHold`: `{ at, by?, reason }` on a draft that left the queue unsent (a person took it back, or the worker gave up).
   Only a person queueing it again clears it.
 - `sales_autopilot_state`: `_id` = ventureId; `{ workspaceId, leaseUntil, workerId, lastRunAt, lastError?, runRequestedAt?, findDay? }`.
@@ -127,7 +164,9 @@ One pass, in this order (the most urgent first, each step only when its switch i
 1. **Replies** (≤ 10): inbound message activities on the venture's leads that wait in the Inbox with no `replyType`. Claude picks the
    reply type (`REPLY_TYPES`, never "silence") and, for a warm one (interested, send_details, price_first, wrong_person…), writes a reply
    draft (`purpose: "reply"`, `inReplyTo`, email only, same thread). The type is applied through the same function the app uses
-   (`applyReplyType`), so opt-outs suppress at once. A reply draft goes to review like any draft and is never queued.
+   (`applyReplyType`), so opt-outs suppress at once. A reply draft goes to review like any draft and is never queued, except the answer
+   to a yes to the practice sample (rule 10): with that switch on, the reviews take it first, and once it passed it is queued at once
+   (`enqueueDraft` as the person it works as, `auto: true`, ≤ 20 a pass) when `sampleYesBlocker` finds nothing; else it waits for a person.
 2. **Review** (≤ 10): drafts `in_review` in the venture. One call each → `pass` or `fail` with issues, saved through the same rule as
    the route (`reviewOutcome`, via "claude", the reviewer session id). A person's approval notice fires as it does today.
 3. **Fix** (≤ 5): drafts `needs_changes` that the autopilot wrote and that were revised fewer than 2 times: the writer rewrites with the
@@ -160,12 +199,12 @@ approved brain notes, the lead's facts, and for the judge the page lines. No pro
 export const sendQueueEnabled = (config: { SALES_AUTOPILOT: "on" | "off"; NODE_ENV: string }) => boolean;
 export type EnqueueResult = { queued: true; notBefore: Date } | { queued: false; reason: string };
 /** Puts a ready email draft in the queue to go from ctx.actor's mailbox. Refuses, with the reason in plain words, what a send would refuse. */
-export function enqueueDraft(ctx: SalesCtx, env: ChannelEnv, draft: AppDocument, lead: AppDocument, options?: { auto?: boolean; accountId?: string; now?: Date }): Promise<EnqueueResult>;
+export function enqueueDraft(ctx: SalesCtx, env: ChannelEnv, draft: AppDocument, lead: AppDocument, options?: { auto?: boolean; accountId?: string; now?: Date; gapMs?: () => number; delayMs?: () => number }): Promise<EnqueueResult>;
 export function unqueueDraft(ctx: SalesCtx, draft: AppDocument, now?: Date): Promise<boolean>;
 export function createSendQueue(options: { database: Database; env: ChannelEnv; pollMs?: number; now?: () => Date; gapMs?: () => number; log?: (line: Record<string, unknown>) => void }): { runOnce(): Promise<number>; start(): void; stop(): Promise<void> };
 ```
 
-- **Enqueue** checks: a first message or the follow-up (a reply is sent from the Inbox, never queued); email channel; status ready; no `sendLock`; not queued already; `sendBlocker` and the version rule clear; the sender
+- **Enqueue** checks: a first message or the follow-up (a reply is sent from the Inbox, never queued, except the answer to a yes below); email channel; status ready; no `sendLock`; not queued already; `sendBlocker` and the version rule clear; the sender
   may edit the lead; the sender has an enabled mailbox usable for the venture (the given one, else their default); the lead has an email
   to send to. `notBefore` = the later of now and the sender's last queued `notBefore` for the venture plus the gap, moved into the next
   working window when it falls outside one. Sets `sendQueue` with `version` = the draft's `updatedAt` **after** this write. Audit
@@ -186,7 +225,20 @@ export function createSendQueue(options: { database: Database; env: ChannelEnv; 
   mailbox instead of counting as a failed try: `attempts` stays, `sendQueue.waits` goes up (the next send is a new request, not a replay).
   A refused address leaves the queue at once.
 - An `auto` entry is sent only while the venture is still on, still "automatic", and still works as the same person; otherwise it is
-  dropped. `dropAutoQueued(scope, ventureId, reason)` drops them all when the settings change.
+  dropped. `dropAutoQueued(scope, ventureId, reason, now?, kind?)` drops them when the settings change (all, or only the cold emails or
+  only the answers to a yes).
+- **The answer to a yes to the practice sample** (`kind: "sample_yes"`, rule 10) is the one reply the queue takes: from the autopilot
+  only (`auto`), as the run-as person, while `sampleOnYes` is on; by email (only from the mailbox their email came in on, named in the
+  entry's `accountId`, to the address that wrote: `answerTo`) or on Instagram (from the account their message came in on, to the
+  conversation linked to the lead). `notBefore` = now + 2 to 6 minutes, any day and hour: no working window, never moved by the cold
+  emails' spacing or by a mailbox's pause ending early, at least a minute after the sender's last send. The worker checks the switch
+  again (off → out, without a hold or a notice) and every check of `sampleYesBlocker` again, before it looks anything up and once more
+  under the send's claims (one fails → out for a person, who is told; the claims are given back). Everything else stays as for any
+  send: `sendDraftThrough`'s checks, the daily cap (reached → it waits for the next morning), the version rule, never twice, a paused
+  mailbox, SPF and DMARC for an automatic send, a bad address, and Instagram's 24 hours (past them → out of the queue, the person told).
+  It never counts toward a mailbox's warm-up (only cold emails do), and nobody's warm-up holds it. After the send: `autoSend.sentAt`,
+  the sample shared, a notice to the run-as person with the lead ("Sent the sample link to Acme (they said yes)"), audit
+  `sales.draft.auto_reply_sent`.
 - Editing, vetoing, discarding or sending a queued draft by hand takes it out of the queue (the routes unset `sendQueue`).
 - Lists: a queued draft is in neither `toReview` nor `readyToSend`; `counts.queuedToSend` counts them and `counts.toApprove` counts ready
   drafts that wait for a person's approval. Draft rows carry `sendQueue`.
@@ -249,7 +301,9 @@ them, for example:
   what is queued to send (with the time). Select all, "Approve and send N". One word per state everywhere.
 - **Inbox**: when the autopilot sorts replies, the reply type arrives filled in and the answer is drafted.
 - **Find leads**: the standing rule on top ("Every working day, find 10 …"), the one-off form under "Run once".
-- **Sales settings**: an Autopilot card (switch, who it works as, the steps, the three sending levels, the daily limit, blockers).
+- **Sales settings**: an Autopilot card (switch, who it works as, the steps, the three sending levels, the daily limit, blockers), and
+  under the sending levels the switch "Send the sample link by itself when a creator says yes" (only the run-as person turns it on).
+  A draft the app answered by itself says "Sent automatically"; while it waits in the queue its line says "Goes automatically".
 - **Channels**: a mailbox's card says what the sender protection is doing (section 5a): a paused queue and why, a record its domain
   lacks, and the warm-up limit while it is below the cap. Test adds a "Domain records (SPF, DMARC)" check.
 - **"Ask Claude" chips** stay only where the app does not do the step itself (the autopilot off, or the step switched off).
@@ -278,5 +332,5 @@ them, for example:
 
 ## 10. Not in v1
 
-WhatsApp, Instagram and LinkedIn sends by the app; automatic answers to replies; closing quiet leads; more than one follow-up; per-step
-models; a spend limit in money.
+WhatsApp and LinkedIn sends by the app's queue, and Instagram ones except the answer to a yes to the practice sample; automatic answers
+to replies, except that one (rule 10); closing quiet leads; more than one follow-up; per-step models; a spend limit in money.

@@ -2,13 +2,13 @@
 // draft the reviewer sent back. The connector's message rules (mcp/tools-sales.ts writeDraft) are applied here again, on the records
 // themselves, before the model is asked and again right before saving (rule 6). By email, or as an Instagram or LinkedIn message a person
 // sends by hand when email can't go (no address, or the lead's email waits for the venture's postal address: pickChannel). Replies are
-// email only. A draft is saved through the same rules as
+// email only, except the answer to a creator's yes to their practice sample on Instagram (rule 10, sample-yes.ts). A draft is saved through the same rules as
 // POST /sales/leads/:id/drafts (one open version per channel: openSiblings) and a rewrite as PATCH /sales/drafts/:id, as the person the
 // autopilot works as, via "claude", with the writer's session id (`auto-w:<uuid>`). Every draft goes to review.
 import { randomUUID } from "node:crypto";
 import type { Document } from "mongodb";
 import { z } from "zod";
-import { CANADA_TEXT, EXIT_STAGES, PRE_CONTACT_STAGES, US_CANADA_OR_NO_COUNTRY, US_OR_CANADA_TEXT, addressMissing, directMessageFooter, leadMarket, postalAddressLine } from "@venture-studio/contracts";
+import { CANADA_TEXT, EXIT_STAGES, PRE_CONTACT_STAGES, SAMPLE_YES, US_CANADA_OR_NO_COUNTRY, US_OR_CANADA_TEXT, addressMissing, directMessageFooter, leadMarket, postalAddressLine } from "@venture-studio/contracts";
 import { atomic, type AppDocument } from "../../db.js";
 import { AppError } from "../../errors.js";
 import { auditSales, settingsFor, type SalesCtx } from "../ctx.js";
@@ -100,16 +100,19 @@ export function firstChannelOf(drafts: readonly AppDocument[]): WriteChannel {
  * Why the autopilot may not write this message for this lead, in plain words, or undefined when it may: the connector's rules (a draft only
  * for a "recommend" lead that does not wait for a person, a first message only before first contact, one follow-up only at contacted, one
  * open version per channel, nothing for a closed or do-not-contact lead), plus rule 4 and email only. `drafts` are the lead's drafts.
+ * `sampleYes`: the answer to a creator's yes to their practice sample (rule 10), which may also answer on Instagram, where they wrote (the
+ * conversation they wrote in is the route: the send checks it).
  */
-export function messageBlocker(lead: AppDocument, drafts: readonly AppDocument[], purpose: Purpose, settings: Pick<SalesSettings, "allowedChannels">, inReplyTo?: string, channel: WriteChannel = "email"): string | undefined {
+export function messageBlocker(lead: AppDocument, drafts: readonly AppDocument[], purpose: Purpose, settings: Pick<SalesSettings, "allowedChannels">, inReplyTo?: string, channel: WriteChannel = "email", sampleYes = false): string | undefined {
   if (lead.deletedAt) return "the lead was deleted";
   if (lead.doNotContact) return "the lead is on the do-not-contact list";
   if ((EXIT_STAGES as readonly unknown[]).includes(lead.stage)) return `the lead is closed (${String(lead.stage)})`;
   if (personVerdict(lead)) return "a person set this lead's verdict";
   if (lead.needsYou) return "the lead waits for a person's decision";
-  if (purpose === "reply" && channel !== "email") return "the autopilot answers replies by email only";
+  const instagramYes = purpose === "reply" && sampleYes && channel === "instagram";
+  if (purpose === "reply" && channel !== "email" && !instagramYes) return "the autopilot answers replies by email only";
   if (!settings.allowedChannels.includes(channel)) return `this venture does not use ${CHANNEL_WORDS[channel].name}`;
-  if (!hasRouteFor(lead, channel)) return `the lead has no ${CHANNEL_WORDS[channel].route}`;
+  if (!instagramYes && !hasRouteFor(lead, channel)) return `the lead has no ${CHANNEL_WORDS[channel].route}`;
   if (purpose === "reply") {
     if (!inReplyTo) return "there is no message to answer";
     if (drafts.some((draft) => draft.purpose === "reply" && draft.inReplyTo === inReplyTo && draft.channel !== "call_opener" && isOpenDraft(draft))) return "a reply to that message already waits";
@@ -237,15 +240,18 @@ export function fixPrompt(lead: AppDocument, offer: OfferContext, draft: AppDocu
 /**
  * Saves a new draft for review (an email, or an Instagram or LinkedIn message: `channel`, email by default), as POST /sales/leads/:id/drafts
  * does for Claude: the lead read again and the rules applied again, the lead's play carried over, and one open version per channel (a
- * second one is refused in the same transaction).
+ * second one is refused in the same transaction). `sampleYes`: the answer to a creator's clear yes to their practice sample (rule 10): the
+ * server marks it `autoSend` (with this writer's session), the one mark that lets a reply go out by itself once its checks pass. Nothing
+ * else sets it: no route and no connector tool.
  */
-export async function createDraft(ctx: SalesCtx, leadId: string, message: { purpose: Purpose; channel?: WriteChannel; subject?: string | undefined; body: string; inReplyTo?: string; sessionId: string }): Promise<AppDocument> {
+export async function createDraft(ctx: SalesCtx, leadId: string, message: { purpose: Purpose; channel?: WriteChannel; subject?: string | undefined; body: string; inReplyTo?: string; sessionId: string; sampleYes?: boolean | undefined }): Promise<AppDocument> {
   const channel = message.channel ?? "email";
   const lead = await loadLead(ctx, leadId);
   requireLeadEditor(ctx, lead, "write drafts for this lead");
   const settings = await settingsFor(ctx, String(lead.ventureId));
   const drafts = await ctx.db.collection("sales_drafts").find({ workspaceId: ctx.workspaceId, leadId: String(lead._id) }).toArray();
-  const blocked = messageBlocker(lead, drafts, message.purpose, settings, message.inReplyTo, channel);
+  const sampleYes = Boolean(message.sampleYes && message.purpose === "reply" && message.inReplyTo && ctx.via === "claude");
+  const blocked = messageBlocker(lead, drafts, message.purpose, settings, message.inReplyTo, channel, sampleYes);
   if (blocked) throw new AppError(409, "CONFLICT", `Not written: ${blocked}`);
   if (message.inReplyTo && !await ctx.db.collection("sales_activities").findOne({ _id: message.inReplyTo, workspaceId: ctx.workspaceId, leadId: String(lead._id), direction: "in" }, { projection: { _id: 1 } })) throw new AppError(400, "BAD_REQUEST", "inReplyTo must be a message from this lead");
   const playId = typeof lead.playId === "string" && await ctx.db.collection("sales_plays").findOne({ _id: lead.playId, workspaceId: ctx.workspaceId, ventureId: lead.ventureId }, { projection: { _id: 1 } }) ? lead.playId : undefined;
@@ -253,19 +259,20 @@ export async function createDraft(ctx: SalesCtx, leadId: string, message: { purp
   const draft = defined({
     _id: randomUUID(), workspaceId: ctx.workspaceId, ventureId: lead.ventureId, leadId: lead._id, playId, inReplyTo: message.inReplyTo, channel, purpose: message.purpose, subject: channel === "email" ? message.subject : undefined, body: message.body,
     status: "in_review", authorId: ctx.actor.id, authorVia: ctx.via, authorSessionId: message.sessionId, createdAt: now, updatedAt: now,
+    autoSend: sampleYes ? { kind: SAMPLE_YES, activityId: message.inReplyTo, at: now, sessionId: message.sessionId } : undefined,
   });
   await atomic(ctx.database, async (session) => {
     const others = await openSiblings(ctx, draft, session);
     if (others.length) throw new AppError(409, "CONFLICT", siblingRefusal(draft, others[0]!));
     await ctx.db.collection("sales_drafts").insertOne(draft, { session });
-    await auditSales(ctx, "sales.draft.create", "draft", String(draft._id), String(lead.ventureId), { channel, purpose: message.purpose, status: "in_review", autopilot: true }, session);
+    await auditSales(ctx, "sales.draft.create", "draft", String(draft._id), String(lead.ventureId), { channel, purpose: message.purpose, status: "in_review", autopilot: true, ...(sampleYes ? { autoSend: SAMPLE_YES } : {}) }, session);
   });
   return draft;
 }
 
 /**
  * Saves a rewrite of a draft the reviewer sent back, as PATCH /sales/drafts/:id does for Claude: back to review, the review and any approval
- * cleared, a new writer session. Only while the draft is still the version that was read (`updatedAt`); the runner raises `autoRevisions` (the rounds) before it asks for the rewrite, so a rewrite that fails still uses up its round.
+ * cleared, a new writer session. A rewritten answer to a yes to the sample is no longer sent by itself (`autoSend` cleared): a person sends it. Only while the draft is still the version that was read (`updatedAt`); the runner raises `autoRevisions` (the rounds) before it asks for the rewrite, so a rewrite that fails still uses up its round.
  */
 export async function reviseDraft(ctx: SalesCtx, draft: AppDocument, message: { subject?: string | undefined; body: string; sessionId: string; round: number }): Promise<void> {
   const lead = await loadLead(ctx, String(draft.leadId));
@@ -275,7 +282,7 @@ export async function reviseDraft(ctx: SalesCtx, draft: AppDocument, message: { 
   await atomic(ctx.database, async (session) => {
     const changed = await ctx.db.collection("sales_drafts").updateOne({ _id: draft._id, status: "needs_changes", sendLock: null, updatedAt: draft.updatedAt }, {
       $set: { ...(message.subject !== undefined ? { subject: message.subject } : {}), body: message.body, status: "in_review", authorId: ctx.actor.id, authorVia: ctx.via, authorSessionId: message.sessionId, updatedAt: now },
-      $unset: { review: "", personApproval: "" },
+      $unset: { review: "", personApproval: "", autoSend: "" },
     }, { session });
     if (!changed.matchedCount) throw new AppError(409, "CONFLICT", "Not fixed: the draft changed meanwhile");
     await auditSales(ctx, "sales.draft.update", "draft", String(draft._id), String(lead.ventureId), { autopilot: true, round: message.round }, session);

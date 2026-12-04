@@ -1,7 +1,8 @@
 // The sales autopilot loop (docs/sales-autopilot.md section 4), built like the lead finder (sales/finder/runner.ts): every minute it takes
 // each venture whose autopilot is on, one at a time, under a lease in `sales_autopilot_state` (5 minutes, renewed while it works; a second
-// API process skips a venture another one holds), and makes one pass in the order of the spec: replies, review, fixes, follow-ups, first
-// messages, judging, the daily search, and (mode "automatic" only) queueing. It works as the venture's chosen person, via "claude", so
+// API process skips a venture another one holds), and makes one pass in the order of the spec: replies, review, the answers to a yes to a
+// practice sample (rule 10, where switched on), fixes, follow-ups, first messages, judging, the daily search, and (mode "automatic" only)
+// queueing. It works as the venture's chosen person, via "claude", so
 // nothing it writes counts as a person's decision. One item's failure is logged and counted and the pass goes on; a model error that won't
 // pass by itself (no key, a refused key, no credit) stops the pass and is kept as `lastError`. One JSON log line per model call and per
 // pass; never a key, page text, a message, a reply or a rule's message (short reason codes only).
@@ -12,7 +13,7 @@
 import { randomUUID } from "node:crypto";
 import { hostname } from "node:os";
 import type { Document } from "mongodb";
-import { SENDABLE_SAMPLE_STATES, findRunInputSchema, OPEN_DRAFT_STATUSES } from "@venture-studio/contracts";
+import { SAMPLE_YES, SENDABLE_SAMPLE_STATES, findRunInputSchema, OPEN_DRAFT_STATUSES } from "@venture-studio/contracts";
 import { atomic, type AppDocument, type Database } from "../../db.js";
 import { AppError } from "../../errors.js";
 import { isHeadOf } from "../access.js";
@@ -37,6 +38,7 @@ import { offerContext } from "./prompt.js";
 import { YOUTUBE_SITE } from "../reach/youtube-links.js";
 import { applySort, checkReply, replyAnswerSchema, replyPrompt } from "./replies.js";
 import { checkReview, draftProblems, reviewAnswerSchema, reviewPrompt, reviewerSession, saveReview } from "./review.js";
+import { SAMPLE_YES_MAX_AGE_MS, sampleYesBlocker, sampleYesOn } from "./sample-yes.js";
 import { STATE, runAsActor, type AutopilotEnv } from "./status.js";
 import { WRITE_CHANNELS, reachableFilter, checkMessage, firstChannelOf, messageReserve, createDraft, firstMessagePrompt, fixPrompt, followUpPrompt, isAutopilotWriter, messageAnswerSchema, messageBlocker, pickChannel, reviseDraft, writerSession, type Purpose, type WriteChannel } from "./write.js";
 import { footerBlocker } from "../channels/dispatch.js";
@@ -252,29 +254,37 @@ export function createAutopilot(options: AutopilotOptions): Autopilot {
       /** Leads that already have this message written (open) or sent: left out of the candidates in the query, so they can't fill a page. */
       const writtenFor = async (purpose: string) => (await drafts.distinct("leadId", { workspaceId, ventureId, purpose, status: { $in: [...OPEN_DRAFT_STATUSES, "sent"] } })).map(String);
 
-      // 1. Replies: sort each one waiting in the Inbox, and draft the answer to a warm email.
+      // The venture answers a creator's clear yes to their practice sample by itself (rule 10, sample-yes.ts).
+      const yesOn = sampleYesOn(auto);
+
+      // 1. Replies: sort each one waiting in the Inbox, and draft the answer to a warm email (and, where switched on, to a yes to the sample,
+      // by email or on Instagram).
       if (auto.replies && modelReady) {
         const waiting = await activities.find({ workspaceId, ventureId, direction: "in", replyType: null, handledAt: null, kind: { $in: [...MESSAGE_KINDS] }, ...onMyLeads, ...triable(now()) }).sort({ at: 1, _id: 1 }).limit(PASS_LIMITS.replies).toArray();
         for (const activity of waiting) await each("replies", activities, activity, async (on) => {
           const lead = await leads.findOne({ _id: activity.leadId, ...live });
           if (!lead) return;
           const offer = await offerContext(db, workspaceId, lead);
-          const answer = await ask({ event: "sales.autopilot.reply", schema: replyAnswerSchema, ...replyPrompt(lead, offer, activity, await lastSent(lead._id)) }, on);
-          const checked = checkReply(answer, activity.kind, lead);
+          const answer = await ask({ event: "sales.autopilot.reply", schema: replyAnswerSchema, ...replyPrompt(lead, offer, activity, await lastSent(lead._id), { sampleOnYes: yesOn }) }, on);
+          const checked = checkReply(answer, activity.kind, lead, { sampleOnYes: yesOn });
           await applySort(ctx, String(activity._id), checked.replyType);
           await count({ repliesSorted: 1 });
           if (checked.problem) log({ level: "info", event: "sales.autopilot.reply_not_drafted", ventureId, id: String(activity._id), code: "rule_broken" });
           if (!checked.draft) return;
           const fresh = await leads.findOne({ _id: lead._id, ...live });
-          if (!fresh || messageBlocker(fresh, await leadDrafts(lead._id), "reply", settings, String(activity._id))) return;
-          await createDraft(ctx, String(lead._id), { purpose: "reply", ...checked.draft, inReplyTo: String(activity._id), sessionId: writerSession() });
+          if (!fresh || messageBlocker(fresh, await leadDrafts(lead._id), "reply", settings, String(activity._id), checked.draft.channel, Boolean(checked.sampleYes))) return;
+          await createDraft(ctx, String(lead._id), { purpose: "reply", ...checked.draft, inReplyTo: String(activity._id), sessionId: writerSession(), sampleYes: checked.sampleYes });
           await count({ replyDrafts: 1 });
         });
       }
 
-      // 2. Review: every draft waiting for review in the venture, each in its own call and session.
+      // 2. Review: every draft waiting for review in the venture, each in its own call and session; an answer to a yes to the sample first
+      // (it is due within minutes).
       if (auto.review && modelReady) {
-        const waiting = await drafts.find({ workspaceId, ventureId, status: "in_review", sendLock: null, ...triable(now()) }).sort({ updatedAt: 1, _id: 1 }).limit(PASS_LIMITS.review).toArray();
+        const reviewable = { workspaceId, ventureId, status: "in_review", sendLock: null, ...triable(now()) };
+        const yeses = await drafts.find({ ...reviewable, "autoSend.kind": SAMPLE_YES }).sort({ updatedAt: 1, _id: 1 }).limit(PASS_LIMITS.review).toArray();
+        const others = await drafts.find({ ...reviewable, "autoSend.kind": { $ne: SAMPLE_YES } }).sort({ updatedAt: 1, _id: 1 }).limit(PASS_LIMITS.review).toArray();
+        const waiting = [...yeses, ...others].slice(0, PASS_LIMITS.review);
         for (const draft of waiting) await each("review", drafts, draft, async (on) => {
           const lead = await leads.findOne({ _id: draft.leadId, ...live });
           if (!lead) return;
@@ -285,6 +295,32 @@ export function createAutopilot(options: AutopilotOptions): Autopilot {
           const status = await saveReview(ctx, draft, checkReview(answer, draftProblems(draft, lead)), reviewerSession());
           await count(status === "ready" ? { passed: 1 } : { needChanges: 1 });
         });
+      }
+
+      // 2b. The answer to a creator's clear yes to their practice sample (rule 10), once it passed the separate review: queued to go by itself
+      // 2 to 6 minutes later, from the run-as person's mailbox (or the Instagram account they wrote to), whatever the day and hour. Only
+      // after every check of sampleYesBlocker passes on the records (enqueue and the send queue check them again); anything else leaves it a
+      // ready draft for a person, as every other reply. A play whose first batch a head hasn't read, or a venture where a person approves
+      // every message, keeps its answers for a person too (sendBlocker).
+      if (yesOn) {
+        // Newest yes first: answers that wait for a person (a check that keeps failing) never crowd out a new one.
+        const answers = await drafts.find({ workspaceId, ventureId, status: "ready", purpose: "reply", "autoSend.kind": SAMPLE_YES, "autoSend.sentAt": null, "autoSend.at": { $gte: new Date(now().getTime() - SAMPLE_YES_MAX_AGE_MS) }, sendQueue: null, sendLock: null, queueHold: null, delivery: null, ...onMyLeads }).sort({ "autoSend.at": -1, _id: 1 }).limit(20).toArray();
+        const person: SalesCtx = { ...ctx, via: "app" };
+        for (const draft of answers) {
+          if (stopped) throw new Stop();
+          try {
+            const lead = await leads.findOne({ _id: draft.leadId, ...live });
+            if (!lead) continue;
+            const play = typeof draft.playId === "string" ? await db.collection("sales_plays").findOne({ _id: draft.playId, workspaceId, ventureId }) : null;
+            if (needsPersonApproval(draft, play, settings) || (draft.channel === "email" && unprovenReason(lead)) || await sampleYesBlocker(db, draft, lead, now())) continue;
+            const result = await enqueue(person, env, draft, lead, { auto: true, now: now() });
+            if (result.queued) await count({ queued: 1 });
+            else log({ level: "info", event: "sales.autopilot.not_queued", ventureId, id: String(draft._id), code: "refused" });
+          } catch (error) {
+            failed++;
+            log({ level: "warn", event: "sales.autopilot.item_failed", step: "sample_yes", ventureId, id: String(draft._id), code: codeOf(error) });
+          }
+        }
       }
 
       // 3. Fixes: the autopilot's own drafts the reviewer sent back, up to MAX_FIX_ROUNDS; after that they stay for a person. The round is

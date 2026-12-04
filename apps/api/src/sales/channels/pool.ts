@@ -5,7 +5,9 @@
 // its first email went from. Otherwise the sends rotate: the mailbox with the most room left today goes first, skipping one that is paused
 // (bounces, the mail server's push-back, a refused password), full for the day (its warm-up limit, up to its own ceiling `dailyLimit`), or,
 // for an automatic send, from a domain without SPF or DMARC. The send queue also waits for a mailbox's turn (its spacing); a person's own
-// "Send now" doesn't. An answer to someone who wrote goes from the mailbox they wrote to.
+// "Send now" doesn't. An answer to someone who wrote goes from the mailbox they wrote to; the one answer the send queue sends by itself (a
+// yes to the practice sample, docs/sales-autopilot.md rule 10) waits there for a pause to end and for SPF and DMARC, never for the warm-up
+// limit or the cold spacing (an answer isn't cold email).
 import { DEFAULT_MAILBOX_DAILY_LIMIT } from "@venture-studio/contracts";
 import type { AppDocument } from "../../db.js";
 import { AppError } from "../../errors.js";
@@ -62,12 +64,16 @@ const earliest = (dates: Date[]) => new Date(Math.min(...dates.map((date) => dat
 
 type PickInput = { ventureId: string; leadId: string; purpose: unknown; accountId?: string | undefined; now: Date; cal: WorkCalendar; queue?: boolean; auto?: boolean; env?: Pick<ChannelEnv, "BETTER_AUTH_SECRET"> | undefined };
 
-/** Why the send queue waits for this one mailbox (the email keeps it): paused, full for the day, its turn not come, or missing records. */
+/**
+ * Why the send queue waits for this one mailbox (the email keeps it): paused, full for the day, its turn not come, or missing records. An
+ * answer (not cold) waits only for a pause and the records.
+ */
 async function waitFor(ctx: Pick<SalesCtx, "db">, day: MailboxDay, input: PickInput, pool: number): Promise<MailboxPick | undefined> {
   const at = { sticky: true as const, pool, account: day.account };
+  const cold = isCold(input.purpose);
   if (day.paused) return { wait: day.paused.until, why: "paused", ...at };
-  if (day.room <= 0) return { wait: nextMorning(input.now, input.cal), why: "full", ...at };
-  if (day.turn && day.turn.getTime() > input.now.getTime()) return { wait: day.turn, why: "turn", ...at };
+  if (cold && day.room <= 0) return { wait: nextMorning(input.now, input.cal), why: "full", ...at };
+  if (cold && day.turn && day.turn.getTime() > input.now.getTime()) return { wait: day.turn, why: "turn", ...at };
   if (input.auto) {
     const problem = recordsProblem(day.account, await senderRecordsFor(ctx.db, day.account, input.now));
     if (problem) return { wait: new Date(input.now.getTime() + 6 * 3_600_000), why: "records", problem, ...at };
@@ -100,7 +106,12 @@ export async function pickMailbox(ctx: SalesCtx, input: PickInput): Promise<Mail
   if (!cold) {
     const id = await stickyId(ctx, input.leadId, true);
     const wrote = usable.find((account) => String(account._id) === id);
-    return { account: wrote ?? chooseSendAccount(usable, input.ventureId) ?? usable[0]!, how: wrote ? "sticky" : "only", pool: usable.length };
+    const account = wrote ?? chooseSendAccount(usable, input.ventureId) ?? usable[0]!;
+    if (input.queue) {
+      const wait = await waitFor(ctx, (await mailboxDays(ctx, [account], input.now, input.cal))[0]!, input, usable.length);
+      if (wait) return wait;
+    }
+    return { account, how: wrote ? "sticky" : "only", pool: usable.length };
   }
   const coldOnes = usable.filter(coldAllowed);
   if (!coldOnes.length) throw new AppError(409, "CONFLICT", NO_COLD_MAILBOX);

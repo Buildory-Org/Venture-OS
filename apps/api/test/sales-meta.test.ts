@@ -3,9 +3,9 @@ import { createHmac } from "node:crypto";
 import test from "node:test";
 import { internalHeaders } from "../src/internal-auth.js";
 import { sealSecret } from "../src/sales/channels/accounts.js";
-import { appsecretProof, configureMeta, metaErrorMessage, signatureMatches } from "../src/sales/channels/meta/graph.js";
+import { appsecretProof, configureMeta, instagramProduct, metaErrorMessage, signatureMatches } from "../src/sales/channels/meta/graph.js";
 import { isOptOut } from "../src/sales/channels/meta/inbound.js";
-import { instagramProvider } from "../src/sales/channels/meta/instagram.js";
+import { instagramProfile, instagramProvider } from "../src/sales/channels/meta/instagram.js";
 import { forgetTemplates, parseTemplates } from "../src/sales/channels/meta/templates.js";
 import { whatsappBody } from "../src/sales/channels/meta/webhook.js";
 import { whatsappProvider } from "../src/sales/channels/meta/whatsapp.js";
@@ -24,7 +24,11 @@ const OTHER_TOKEN = "EAAG-test-other-token-000222";
 const OTHER_APP_SECRET = "test-app-secret-other-app";
 const IG_TOKEN = "IGAA-test-instagram-token-000333";
 const IG_APP_SECRET = "test-app-secret-instagram";
-const SECRETS = [WA_TOKEN, WA_APP_SECRET, OTHER_TOKEN, OTHER_APP_SECRET, IG_TOKEN, IG_APP_SECRET];
+const IGU_TOKEN = "EAAG-test-unified-system-user-token-000444";
+const IGU_APP_SECRET = "test-app-secret-meta-app-unified";
+const IGF_TOKEN = "EAAG-test-facebook-page-token-000555";
+const IGF_APP_SECRET = "test-app-secret-meta-app-facebook";
+const SECRETS = [WA_TOKEN, WA_APP_SECRET, OTHER_TOKEN, OTHER_APP_SECRET, IG_TOKEN, IG_APP_SECRET, IGU_TOKEN, IGU_APP_SECRET, IGF_TOKEN, IGF_APP_SECRET];
 const PHONE_ID = "1065403522429";
 const PHONE_ID_2 = "1065403522430";
 const WABA_ID = "2049876543210";
@@ -315,6 +319,159 @@ test("Instagram: send replies to the Instagram-scoped id on graph.instagram.com;
   } finally { meta.restore(); }
 });
 
+test("Instagram with Unified login: graph.facebook.com with appsecret_proof; the test reads the saved id, names the ones the token can see, and subscribes messages", async () => {
+  configureMeta({ graphVersion: "v25.0" });
+  const meta = standInMeta();
+  const doc = { ...IG_DOC, settings: { instagramAccountId: IG_ID, login: "unified", username: "alpha.studio" } };
+  const secrets = { accessToken: IGU_TOKEN, appSecret: IGU_APP_SECRET };
+  const signal = () => new AbortController().signal;
+  const where = (call: Call) => `${call.method} ${call.url.origin}${call.url.pathname}`;
+  try {
+    meta.answer(() => Response.json({ recipient_id: "5550001", message_id: "aWdfSENT2" }));
+    const sent = await send(instagramProvider, { account: doc, secrets, to: "5550001", body: "Thanks for writing!" });
+    assert.deepEqual(sent, { state: "sent", externalId: "aWdfSENT2", threadKey: "ig-x:5550001", to: "5550001", from: "@alpha.studio" });
+    const call = meta.calls.at(-1)!;
+    assert.equal(where(call), `POST https://graph.facebook.com/v25.0/${IG_ID}/messages`);
+    assert.equal(call.headers.authorization, `Bearer ${IGU_TOKEN}`);
+    assert.equal(call.url.searchParams.get("appsecret_proof"), appsecretProof(IGU_TOKEN, IGU_APP_SECRET));
+    assert.ok(!call.url.href.includes(IGU_TOKEN) && !call.url.href.includes(IGU_APP_SECRET));
+    assert.deepEqual(call.body, { recipient: { id: "5550001" }, message: { text: "Thanks for writing!" } });
+
+    meta.answer(() => Response.json({ error: { message: "This message is sent outside of allowed window.", code: 10, error_subcode: 2018278 } }, { status: 400 }));
+    assert.deepEqual(await send(instagramProvider, { account: doc, secrets, to: "5550001", body: "Hello" }), { state: "failed", error: "More than 24 hours have passed since they last wrote: answer from the Instagram app and mark it sent" });
+    meta.answer(() => Response.json({ error: { message: "(#200) The user has not given permission", code: 200 } }, { status: 403 }));
+    assert.match((await send(instagramProvider, { account: doc, secrets, to: "5550001", body: "Hello" }) as any).error, /instagram_manage_messages.*Allow access to messages/);
+    meta.answer(() => Response.json({ error: { message: "Error validating access token", code: 190 } }, { status: 400 }));
+    assert.match((await send(instagramProvider, { account: doc, secrets, to: "5550001", body: "Hello" }) as any).error, /Unified login page/);
+
+    // The test: the saved account (a system user's token has no Instagram /me), then its messages subscribed to the app.
+    meta.answer((request) => {
+      if (where(request) === `GET https://graph.facebook.com/v25.0/${IG_ID}`) return Response.json({ id: IG_ID, username: "alpha.studio" });
+      if (where(request) === `POST https://graph.facebook.com/v25.0/${IG_ID}/subscribed_apps`) return Response.json({ success: true });
+      return undefined;
+    });
+    let before = meta.calls.length;
+    const passed = await instagramProvider.test(doc as any, secrets, signal()) as any;
+    assert.equal(passed.ok, true, passed.message);
+    assert.deepEqual(passed.learned, { username: "alpha.studio" });
+    assert.match(passed.message, /Nothing was sent/);
+    const testCalls = meta.calls.slice(before);
+    assert.deepEqual(testCalls.map(where), [`GET https://graph.facebook.com/v25.0/${IG_ID}`, `POST https://graph.facebook.com/v25.0/${IG_ID}/subscribed_apps`]);
+    assert.equal(testCalls[0]!.url.searchParams.get("fields"), "id,username");
+    assert.equal(testCalls[1]!.url.searchParams.get("subscribed_fields"), "messages");
+    assert.equal(testCalls[1]!.body, undefined);
+    assert.ok(testCalls.every((request) => request.url.searchParams.get("appsecret_proof") === appsecretProof(IGU_TOKEN, IGU_APP_SECRET)));
+    assert.ok(!meta.calls.some((request) => request.url.hostname === "graph.instagram.com" || request.url.pathname.endsWith("/me")), "Unified login never asks graph.instagram.com or /me");
+
+    // A token that can't see the saved id: the ids it can see are named, and nothing is subscribed.
+    meta.answer((request) => request.url.pathname === "/v25.0/me/assigned_instagram_accounts" ? Response.json({ data: [{ id: "17841499999999999", username: "edithood" }], paging: {} }) : undefined);
+    before = meta.calls.length;
+    const wrong = await instagramProvider.test(doc as any, secrets, signal());
+    assert.equal(wrong.ok, false);
+    assert.match(wrong.message, /can't see Instagram account 17841400000000001\. It can see @edithood \(id 17841499999999999\): save that id/);
+    assert.ok(meta.calls.slice(before).every((request) => request.method === "GET"));
+    meta.answer((request) => request.url.pathname === "/v25.0/me/assigned_instagram_accounts" ? Response.json({ data: [] }) : undefined);
+    assert.match((await instagramProvider.test(doc as any, secrets, signal())).message, /can't see any Instagram account/);
+    meta.answer(() => Response.json({ error: { message: "Error validating access token", code: 190 } }, { status: 400 }));
+    assert.match((await instagramProvider.test(doc as any, secrets, signal())).message, /^Instagram account: Instagram refused the access token/);
+    // Any other refusal is shown as Meta gave it: the list of reachable accounts is asked only when the token can't see the id.
+    meta.answer(() => Response.json({ error: { message: "(#10) Requires instagram_basic", code: 10 } }, { status: 403 }));
+    before = meta.calls.length;
+    assert.match((await instagramProvider.test(doc as any, secrets, signal())).message, /^Instagram account: Instagram says the token is missing a permission/);
+    assert.deepEqual(meta.calls.slice(before).map(where), [`GET https://graph.facebook.com/v25.0/${IG_ID}`]);
+    meta.answer((request) => request.url.pathname === "/v25.0/me/assigned_instagram_accounts" ? Response.json({ data: [{ id: IG_ID, username: "alpha.studio" }] }) : undefined);
+    const listed = await instagramProvider.test(doc as any, secrets, signal());
+    assert.equal(listed.ok, false);
+    assert.doesNotMatch(listed.message, /save that id/, "never asks to save the id that is already saved");
+
+    // Meta refuses the subscription: not connected, with the reason.
+    meta.answer((request) => request.method === "GET" ? Response.json({ id: IG_ID, username: "alpha.studio" }) : Response.json({ error: { message: "(#200) Requires instagram_manage_messages", code: 200 } }, { status: 403 }));
+    const unsubscribed = await instagramProvider.test(doc as any, secrets, signal());
+    assert.equal(unsubscribed.ok, false);
+    assert.match(unsubscribed.message, /^Messages to the app: .*instagram_manage_messages/);
+
+    // A sender's profile is asked on graph.facebook.com too.
+    meta.answer((request) => request.url.pathname === "/v25.0/5550001" ? Response.json({ username: "some.one", name: "Some One" }) : undefined);
+    assert.deepEqual(await instagramProfile(secrets, "5550001", "instagram_unified"), { username: "some.one", name: "Some One" });
+    assert.equal(meta.calls.at(-1)!.url.origin, "https://graph.facebook.com");
+    assert.equal(meta.calls.at(-1)!.url.searchParams.get("fields"), "username,name");
+  } finally { meta.restore(); }
+});
+
+test("Instagram with Facebook login: the Page token on graph.facebook.com; the test checks the Page's linked account and subscribes the Page; replies go to /me/messages", async () => {
+  configureMeta({ graphVersion: "v25.0" });
+  const meta = standInMeta();
+  const doc = { ...IG_DOC, settings: { instagramAccountId: IG_ID, login: "facebook", username: "alpha.studio" } };
+  const secrets = { accessToken: IGF_TOKEN, appSecret: IGF_APP_SECRET };
+  const signal = () => new AbortController().signal;
+  const where = (call: Call) => `${call.method} ${call.url.origin}${call.url.pathname}`;
+  const PAGE_ID = "1029384756123";
+  assert.deepEqual([instagramProduct({ login: "facebook" }), instagramProduct({ login: "unified" }), instagramProduct({ login: "instagram" }), instagramProduct({})], ["instagram_facebook", "instagram_unified", "instagram", "instagram"]);
+  try {
+    meta.answer(() => Response.json({ recipient_id: "5550001", message_id: "aWdfSENT3" }));
+    const sent = await send(instagramProvider, { account: doc, secrets, to: "5550001", body: "Thanks for writing!" });
+    assert.deepEqual(sent, { state: "sent", externalId: "aWdfSENT3", threadKey: "ig-x:5550001", to: "5550001", from: "@alpha.studio" });
+    const call = meta.calls.at(-1)!;
+    assert.equal(where(call), "POST https://graph.facebook.com/v25.0/me/messages", "sent as the Page");
+    assert.equal(call.headers.authorization, `Bearer ${IGF_TOKEN}`);
+    assert.equal(call.url.searchParams.get("appsecret_proof"), appsecretProof(IGF_TOKEN, IGF_APP_SECRET));
+    assert.ok(!call.url.href.includes(IGF_TOKEN) && !call.url.href.includes(IGF_APP_SECRET));
+    assert.deepEqual(call.body, { recipient: { id: "5550001" }, message: { text: "Thanks for writing!" } });
+    meta.answer(() => Response.json({ error: { message: "Error validating access token", code: 190 } }, { status: 400 }));
+    assert.match((await send(instagramProvider, { account: doc, secrets, to: "5550001", body: "Hello" }) as any).error, /new Page access token/);
+    meta.answer(() => Response.json({ error: { message: "(#200) Requires pages_manage_metadata", code: 200 } }, { status: 403 }));
+    assert.match((await send(instagramProvider, { account: doc, secrets, to: "5550001", body: "Hello" }) as any).error, /pages_manage_metadata.*Allow access to messages/);
+
+    // The test: the Page behind the token, its linked account, the username, then the Page subscribed.
+    meta.answer((request) => {
+      if (where(request) === "GET https://graph.facebook.com/v25.0/me") return Response.json({ id: PAGE_ID, name: "Vice City Fails", instagram_business_account: { id: IG_ID } });
+      if (where(request) === `GET https://graph.facebook.com/v25.0/${IG_ID}`) return Response.json({ id: IG_ID, username: "alpha.studio" });
+      if (where(request) === `POST https://graph.facebook.com/v25.0/${PAGE_ID}/subscribed_apps`) return Response.json({ success: true });
+      return undefined;
+    });
+    let before = meta.calls.length;
+    const passed = await instagramProvider.test(doc as any, secrets, signal()) as any;
+    assert.equal(passed.ok, true, passed.message);
+    assert.deepEqual(passed.learned, { username: "alpha.studio" });
+    assert.match(passed.checks[0].detail, /@alpha\.studio, linked to the Page Vice City Fails/);
+    const testCalls = meta.calls.slice(before);
+    assert.deepEqual(testCalls.map(where), ["GET https://graph.facebook.com/v25.0/me", `GET https://graph.facebook.com/v25.0/${IG_ID}`, `POST https://graph.facebook.com/v25.0/${PAGE_ID}/subscribed_apps`]);
+    assert.equal(testCalls[0]!.url.searchParams.get("fields"), "id,name,instagram_business_account");
+    assert.equal(testCalls[2]!.url.searchParams.get("subscribed_fields"), "messages");
+    assert.ok(testCalls.every((request) => request.url.searchParams.get("appsecret_proof") === appsecretProof(IGF_TOKEN, IGF_APP_SECRET)));
+    assert.ok(!meta.calls.some((request) => request.url.hostname === "graph.instagram.com"));
+
+    // A username the account won't give still connects (it is only a label).
+    meta.answer((request) => where(request) === "GET https://graph.facebook.com/v25.0/me" ? Response.json({ id: PAGE_ID, name: "Vice City Fails", instagram_business_account: { id: IG_ID } }) : request.method === "POST" ? Response.json({ success: true }) : undefined);
+    const noName = await instagramProvider.test(doc as any, secrets, signal()) as any;
+    assert.deepEqual([noName.ok, noName.learned], [true, undefined]);
+
+    // The Page is linked to another account: its id is named, nothing subscribed.
+    meta.answer((request) => where(request) === "GET https://graph.facebook.com/v25.0/me" ? Response.json({ id: PAGE_ID, name: "Vice City Fails", instagram_business_account: { id: "17841499999999999" } }) : undefined);
+    before = meta.calls.length;
+    const other = await instagramProvider.test(doc as any, secrets, signal());
+    assert.equal(other.ok, false);
+    assert.match(other.message, /The Page Vice City Fails is linked to Instagram account id 17841499999999999, not 17841400000000001: save 17841499999999999/);
+    assert.ok(meta.calls.slice(before).every((request) => request.method === "GET"));
+    // A user token, or a Page with no Instagram account: told to use the Page token.
+    meta.answer((request) => where(request) === "GET https://graph.facebook.com/v25.0/me" ? Response.json({ id: "10000000001", name: "Someone" }) : undefined);
+    assert.match((await instagramProvider.test(doc as any, secrets, signal())).message, /isn't the access token of a Facebook Page linked to an Instagram account/);
+    meta.answer(() => Response.json({ error: { message: "Error validating access token", code: 190 } }, { status: 400 }));
+    assert.match((await instagramProvider.test(doc as any, secrets, signal())).message, /^Facebook Page: .*new Page access token/);
+    // Meta refuses the Page subscription (missing pages_manage_metadata): not connected, with the reason.
+    meta.answer((request) => request.method === "GET" ? (request.url.pathname.endsWith("/me") ? Response.json({ id: PAGE_ID, name: "Vice City Fails", instagram_business_account: { id: IG_ID } }) : Response.json({ id: IG_ID, username: "alpha.studio" })) : Response.json({ error: { message: "(#200) Requires pages_manage_metadata", code: 200 } }, { status: 403 }));
+    const unsubscribed = await instagramProvider.test(doc as any, secrets, signal());
+    assert.equal(unsubscribed.ok, false);
+    assert.match(unsubscribed.message, /^Messages to the app: .*pages_manage_metadata/);
+
+    // A sender's profile is asked with the Page token on graph.facebook.com.
+    meta.answer((request) => request.url.pathname === "/v25.0/5550001" ? Response.json({ username: "some.one", name: "Some One" }) : undefined);
+    assert.deepEqual(await instagramProfile(secrets, "5550001", "instagram_facebook"), { username: "some.one", name: "Some One" });
+    assert.equal(`${meta.calls.at(-1)!.url.origin}`, "https://graph.facebook.com");
+    assert.equal(meta.calls.at(-1)!.url.searchParams.get("appsecret_proof"), appsecretProof(IGF_TOKEN, IGF_APP_SECRET));
+  } finally { meta.restore(); }
+});
+
 // ---- The webhook -----------------------------------------------------------------------------------------------------------
 
 test("webhook: the handshake answers our verify tokens only; deliveries count only when signed by an account they name", { skip }, async () => {
@@ -530,6 +687,19 @@ test("Instagram inbound: matched by a link or by the sender's username (looked u
       await deliver(origin, igPayload([igText("5550003", "No profile for me")]), IG_APP_SECRET);
       const unnamed = await db.collection("sales_inbound").findOne({ from: "5550003" });
       assert.deepEqual([unnamed?.name, unnamed?.messages], [undefined, 1]);
+
+      // An account on Unified login: signed with its Meta app's secret, and the sender's name asked on graph.facebook.com with the proof.
+      const IG_ID_U = "17841400000000002";
+      await seedAccount(db, { id: "ig-u", kind: "instagram", settings: { instagramAccountId: IG_ID_U, login: "unified" }, token: IGU_TOKEN, appSecret: IGU_APP_SECRET });
+      profiles["5550005"] = { username: "unified.person", name: "Unified Person" };
+      assert.equal((await deliver(origin, igPayload([igText("5550005", "Through the new app")], IG_ID_U), IG_APP_SECRET)).status, 401, "the Instagram-login app's secret doesn't sign for it");
+      assert.equal((await deliver(origin, igPayload([igText("5550005", "Through the new app")], IG_ID_U), IGU_APP_SECRET)).status, 200);
+      const unifiedLookup = meta.calls.at(-1)!;
+      assert.equal(`${unifiedLookup.method} ${unifiedLookup.url.origin}${unifiedLookup.url.pathname}`, "GET https://graph.facebook.com/v25.0/5550005");
+      assert.equal(unifiedLookup.url.searchParams.get("appsecret_proof"), appsecretProof(IGU_TOKEN, IGU_APP_SECRET));
+      assert.equal(unifiedLookup.headers.authorization, `Bearer ${IGU_TOKEN}`);
+      const viaUnified = await db.collection("sales_inbound").findOne({ from: "5550005", open: true });
+      assert.deepEqual([viaUnified?.accountId, viaUnified?.name, viaUnified?.body], ["ig-u", "@unified.person", "Through the new app"]);
 
       // Instagram deliveries are signed with the Instagram app's secret.
       assert.equal((await deliver(origin, igPayload([igText("5550001", "forged")]), WA_APP_SECRET)).status, 401);

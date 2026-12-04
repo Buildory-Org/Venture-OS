@@ -1,6 +1,6 @@
 "use client";
 import { useEffect, useState } from "react";
-import { PERSONAL_CHANNEL_KINDS, type ChannelAccount, type ChannelKind } from "@venture-studio/contracts";
+import { PERSONAL_CHANNEL_KINDS, type ChannelAccount, type ChannelKind, type InstagramLogin } from "@venture-studio/contracts";
 import { getCachedChannelAccounts } from "@/lib/sales-channels-api";
 import type { Tone } from "./sales-ui";
 
@@ -78,7 +78,7 @@ export function useChannelAccounts(enabled = true): { accounts: ChannelAccount[]
 }
 
 /** How to connect the venture's WhatsApp number or Instagram account on Meta's side, in plain steps (docs/sales-channels.md section 9). */
-export const META_STEPS: Record<"whatsapp" | "instagram", string[]> = {
+export const META_STEPS: Record<"whatsapp" | "instagram" | "instagram_unified" | "instagram_facebook", string[]> = {
   whatsapp: [
     "In Meta Business Manager, open the venture's app (or create one), add the WhatsApp product and add the business phone number.",
     "In Business settings, create a system user that can use the WhatsApp Business account, and generate a permanent token with the whatsapp_business_messaging and whatsapp_business_management permissions.",
@@ -93,4 +93,28 @@ export const META_STEPS: Record<"whatsapp" | "instagram", string[]> = {
     "In the app's Webhooks settings, paste the callback URL and verify token shown on this card, and subscribe to messages.",
     "The app answers people within 24 hours of their last message. A first message to someone who hasn't written goes from the Instagram app.",
   ],
+  instagram_facebook: [
+    "Link the venture's professional Instagram account to a Facebook Page (in the Instagram app's Accounts Center, or the Page's Linked accounts).",
+    "In the Meta app, open Instagram > API setup with Facebook login (Meta marks it legacy; it still works). That page has no token button: the Page's token comes from the Graph API Explorer.",
+    "In the Graph API Explorer (developers.facebook.com/tools/explorer), pick this Meta app, add instagram_basic, instagram_manage_messages, pages_manage_metadata, pages_show_list and business_management, select Generate Access Token and allow the Page.",
+    "For a token that doesn't expire: open that user token in the Access Token Debugger and select Extend Access Token, put the extended token back in the Explorer, ask GET me/accounts and copy the Page's access_token. (Picking the Page under User or Page gives one that lasts about an hour.)",
+    "In the Instagram app, turn on Allow access to messages (Settings > Messages and story replies > Message controls).",
+    "Here, choose Facebook login, paste the Instagram account id, the Page token, and the app secret (App settings > Basic). Then press Test: it also tells Meta to send the Page's messages to the app.",
+    "Under Configure webhooks on the API setup with Facebook login page, paste the callback URL and verify token shown on this card, and subscribe to messages. Meta sends messages from people with no role on the app only once it is Live with Advanced Access (App Review). The app answers within 24 hours of a person's last message.",
+  ],
+  instagram_unified: [
+    "In the Meta app (owned by a business portfolio), open Use cases > Manage messaging & content on Instagram > Customize > API setup with Unified login. Under Configure your app, create a configuration (it needs instagram_basic and instagram_manage_messages), use it, and save an HTTPS redirect URL you own, such as this app's address.",
+    "Under Generate access tokens, select Add account and invite the venture's Instagram account as a tester; accept it on instagram.com (Settings > Website permissions > Apps and websites > Tester invites). Then select Generate token, log in and copy the token: Meta shows it only once.",
+    "In the Instagram app, turn on Allow access to messages (Settings > Messages and story replies > Message controls).",
+    "Here, choose Unified login, paste the Instagram account id, the token, and the app secret (App settings > Basic). Then press Test: it also tells Meta to send this account's messages to the app.",
+    "Under Configure webhooks on the same setup page, paste the callback URL and verify token shown on this card, verify, and subscribe to messages.",
+    "Meta sends messages from people who have no role on the Meta app only once the app is Live with Advanced Access (App Review). The app answers within 24 hours of a person's last message; a first message to someone who hasn't written goes from the Instagram app.",
+  ],
 };
+
+/** Which steps an account (or the form, before it is saved) follows: Instagram's depend on the login its Meta app uses. */
+export function metaStepsFor(kind: "whatsapp" | "instagram", login?: InstagramLogin): string[] {
+  if (kind === "instagram" && login === "facebook") return META_STEPS.instagram_facebook;
+  if (kind === "instagram" && login === "unified") return META_STEPS.instagram_unified;
+  return META_STEPS[kind];
+}

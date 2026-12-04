@@ -2,10 +2,11 @@
 import { useState } from "react";
 import clsx from "clsx";
 import type { z } from "zod";
+import type { InstagramLogin } from "@venture-studio/contracts";
 import { Check, ChevronDown, Copy, Info } from "@/components/ui/icons";
 import { inputClass, secondaryClass } from "@/components/studio/primitives";
 import { copyText } from "./draft-shared";
-import { META_STEPS } from "./channel-model";
+import { metaStepsFor } from "./channel-model";
 
 // Pieces shared by the account forms and cards on Sales > Channels.
 
@@ -80,14 +81,14 @@ export function VentureChoice({ choices, ventureIds, defaultFor, onChange, noun 
 }
 
 /** The plain-words setup steps on Meta's side, folded away until asked for. */
-export function HowToConnect({ kind, defaultOpen = false }: { kind: "whatsapp" | "instagram"; defaultOpen?: boolean }) {
+export function HowToConnect({ kind, login, defaultOpen = false }: { kind: "whatsapp" | "instagram"; login?: InstagramLogin; defaultOpen?: boolean }) {
   const [open, setOpen] = useState(defaultOpen);
   const panelId = `how-to-${kind}`;
   return <div className="rounded-xl border border-neutral-200 bg-neutral-50">
     <button type="button" aria-expanded={open} aria-controls={panelId} onClick={() => setOpen(!open)} className="flex min-h-11 w-full items-center gap-2 rounded-xl px-3 text-left text-xs font-semibold text-neutral-700 transition-colors duration-150 hover:bg-neutral-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary-600">
       <Info size={14} aria-hidden="true" className="shrink-0 text-neutral-400" /><span className="min-w-0 flex-1">How to connect {kind === "whatsapp" ? "a WhatsApp number" : "an Instagram account"}</span><ChevronDown size={15} aria-hidden="true" className={clsx("shrink-0 text-neutral-400 transition-transform duration-150", open && "rotate-180")} />
     </button>
-    {open && <ol id={panelId} className="vso-fade-enter list-decimal space-y-2 px-3 pb-3 pl-8 text-xs leading-5 text-neutral-600 marker:font-semibold marker:text-neutral-400">{META_STEPS[kind].map((step) => <li key={step} className="pl-1">{step}</li>)}</ol>}
+    {open && <ol id={panelId} className="vso-fade-enter list-decimal space-y-2 px-3 pb-3 pl-8 text-xs leading-5 text-neutral-600 marker:font-semibold marker:text-neutral-400">{metaStepsFor(kind, login).map((step) => <li key={step} className="pl-1">{step}</li>)}</ol>}
   </div>;
 }
 

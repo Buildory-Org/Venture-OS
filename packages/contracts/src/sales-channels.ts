@@ -50,7 +50,15 @@ export const emailAccountSettingsSchema = z.object({
 /** A mailbox's sends left the venture's outreach pool, by default. */
 export const DEFAULT_MAILBOX_DAILY_LIMIT = 25;
 export const whatsappAccountSettingsSchema = z.object({ phoneNumberId: metaIdSchema, businessAccountId: metaIdSchema, displayNumber: z.string().trim().max(40).optional() });
-export const instagramAccountSettingsSchema = z.object({ instagramAccountId: metaIdSchema, username: z.string().trim().max(80).optional() });
+/**
+ * How the Meta app reaches an Instagram account. `facebook`: Instagram API with Facebook Login (graph.facebook.com, the access token of the
+ * Facebook Page linked to the account, the Meta app's own secret). `unified`: Instagram API with Unified Login (graph.facebook.com, a
+ * system-user token, the Meta app's own secret), the only setup new Meta apps show and the form's default. `instagram`: Instagram API with Instagram Login
+ * (graph.instagram.com), older apps only. Accounts saved before this choice existed have none and use Instagram login.
+ */
+export const INSTAGRAM_LOGINS = ["facebook", "unified", "instagram"] as const;
+export type InstagramLogin = (typeof INSTAGRAM_LOGINS)[number];
+export const instagramAccountSettingsSchema = z.object({ instagramAccountId: metaIdSchema, login: z.enum(INSTAGRAM_LOGINS).optional(), username: z.string().trim().max(80).optional() });
 export const linkedinAccountSettingsSchema = z.object({
   profileUrl: z.url().refine((value) => /^https:\/\/([a-z]{2,3}\.)?linkedin\.com\/in\//i.test(value), "a LinkedIn profile address (https://www.linkedin.com/in/…)"),
   name: z.string().trim().max(120).optional(),

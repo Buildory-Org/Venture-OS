@@ -1,11 +1,17 @@
-// Instagram through a venture's professional account (Instagram API with Instagram Login, graph.instagram.com) (docs/sales-channels.md
-// section 5). The test reads the account behind the token (/me) without sending anything. A send is a reply to someone who wrote first,
-// within 24 hours of their last message (the send route checks the window): POST /<instagramAccountId>/messages to their Instagram-scoped
-// id. First messages are never sent by the app (Meta's rules): people copy them into the Instagram app and mark them sent.
+// Instagram through a venture's professional account (docs/sales-channels.md section 5), in one of three ways the account's settings name:
+// Instagram API with Facebook Login (`login: "facebook"`: graph.facebook.com, the access token of the Facebook Page linked to the account),
+// Instagram API with Unified Login (`login: "unified"`: graph.facebook.com, a system-user token) or Instagram API with Instagram Login
+// (graph.instagram.com, older apps; accounts saved before the choice). The test reads the account behind the token without sending a
+// message, then (Facebook and Unified Login) subscribes its messages to the app, which Meta needs before it calls the webhook: Facebook
+// Login reads the Page behind the token (/me) and its linked Instagram account and subscribes the Page; Unified Login reads the saved
+// account id (and, when the token can't see it, lists the accounts it can) and subscribes the account; Instagram Login reads /me. A send is
+// a reply to someone who wrote first, within 24 hours of their last message (the send route checks the window), to their Instagram-scoped
+// id: POST /me/messages with the Page token (Facebook Login), else POST /<instagramAccountId>/messages. First messages are never sent by
+// the app (Meta's rules): people copy them into the Instagram app and mark them sent.
 import type { ChannelAccountTest } from "@venture-studio/contracts";
 import type { AppDocument } from "../../../db.js";
 import type { ChannelProvider, SendOutcome, SendRequest } from "../provider.js";
-import { graphCall, type MetaSecrets } from "./graph.js";
+import { graphCall, instagramProduct, type MetaProduct, type MetaSecrets } from "./graph.js";
 import type { MetaTestResult } from "./whatsapp.js";
 
 const META_ID = /^\d{5,30}$/;
@@ -22,6 +28,8 @@ async function testInstagram(account: AppDocument, secrets: Record<string, strin
     return { ok: false, message: detail, checks: [{ name: "Token and app secret", ok: false, detail }] };
   }
   const expected = String(settings.instagramAccountId ?? "");
+  if (instagramProduct(settings) === "instagram_unified") return testUnified(expected, secrets, signal);
+  if (instagramProduct(settings) === "instagram_facebook") return testFacebook(expected, secrets, signal);
   const me = await graphCall<any>("instagram", secrets, "GET", "me", { query: { fields: "user_id,username" }, signal });
   if (!me.ok) return { ok: false, message: `Instagram account: ${me.message}`, checks: [{ name: "Instagram account", ok: false, detail: me.message }] };
   const userId = me.data?.user_id === undefined ? "" : String(me.data.user_id);
@@ -39,6 +47,79 @@ async function testInstagram(account: AppDocument, secrets: Record<string, strin
   };
 }
 
+const handle = (username: unknown) => (typeof username === "string" && /^[A-Za-z0-9._]{1,30}$/.test(username) ? username : undefined);
+
+/**
+ * Unified Login: the token is a system user's, so /me is not the Instagram account. Read the saved account id directly; only when Meta says
+ * the token can't see it (code 100, subcode 33) say which accounts it can see (/me/assigned_instagram_accounts); any other refusal is shown
+ * as Meta gave it. Then subscribe the account's messages to this app (idempotent): without it Meta never calls the webhook.
+ */
+async function testUnified(expected: string, secrets: Record<string, string>, signal: AbortSignal): Promise<MetaTestResult> {
+  const product: MetaProduct = "instagram_unified";
+  const checks: ChannelAccountTest["checks"] = [];
+  const account = META_ID.test(expected) ? await graphCall<any>(product, secrets, "GET", expected, { query: { fields: "id,username" }, signal }) : undefined;
+  const seen = account?.ok ? String(account.data?.id ?? "") : "";
+  if (account && !account.ok && !(account.code === 100 && account.subcode === 33)) {
+    const detail = `Instagram account: ${account.message}`;
+    checks.push({ name: "Instagram account", ok: false, detail });
+    return { ok: false, message: detail, checks };
+  }
+  if (!account?.ok || seen !== expected) {
+    const reachable = await graphCall<any>(product, secrets, "GET", "me/assigned_instagram_accounts", { query: { fields: "id,username" }, signal });
+    const found = reachable.ok && Array.isArray(reachable.data?.data)
+      ? reachable.data.data.map((item: any) => ({ id: String(item?.id ?? ""), username: handle(item?.username) })).filter((item: { id: string }) => META_ID.test(item.id)).slice(0, 5)
+      : [];
+    if (found.some((item: { id: string }) => item.id === expected)) {
+      const detail = `Instagram account: ${account && !account.ok ? account.message : "Meta answered for another account: press Test again"}`;
+      checks.push({ name: "Instagram account", ok: false, detail });
+      return { ok: false, message: detail, checks };
+    }
+    const named = found.map((item: { id: string; username?: string }) => `${item.username ? `@${item.username} ` : ""}(id ${item.id})`).join(", ");
+    const detail = found.length ? `This token can't see Instagram account ${expected}. It can see ${named}: save ${found.length > 1 ? "one of those ids" : "that id"} as the Instagram account id, or give this account to the token's configuration in the Meta app`
+      : reachable.ok ? "This token can't see any Instagram account: in the Meta app's Unified login configuration, add the venture's Instagram account and generate the token again"
+      : `Instagram account: ${account && !account.ok ? account.message : reachable.message}`;
+    checks.push({ name: "Instagram account", ok: false, detail });
+    return { ok: false, message: detail, checks };
+  }
+  const username = handle(account.data?.username);
+  checks.push({ name: "Instagram account", ok: true, detail: username ? `@${username}` : `id ${expected}` });
+  const subscribed = await graphCall<any>(product, secrets, "POST", `${expected}/subscribed_apps`, { query: { subscribed_fields: "messages" }, signal });
+  if (!subscribed.ok || subscribed.data?.success !== true) {
+    const detail = subscribed.ok ? "Meta didn't confirm that this account's messages go to the app: press Test again" : `Messages to the app: ${subscribed.message}`;
+    checks.push({ name: "Messages to the app", ok: false, detail });
+    return { ok: false, message: detail, checks };
+  }
+  checks.push({ name: "Messages to the app", ok: true, detail: "On: Meta sends this account's messages to the app's webhook" });
+  checks.push({ name: "Webhook signature", ok: true, detail: "Meta signs each message with the app secret (App settings > Basic): it is checked when the first one arrives" });
+  return { ok: true, message: `Connected${username ? `: @${username}` : ""}. Nothing was sent.`, checks, ...(username ? { learned: { username } } : {}) };
+}
+
+/**
+ * Facebook Login: the token is the linked Facebook Page's, so /me is the Page. It must be linked to the saved Instagram account; the
+ * username is read from the account (best effort). Then the Page's messages are subscribed to this app (idempotent): without it Meta never
+ * calls the webhook.
+ */
+async function testFacebook(expected: string, secrets: Record<string, string>, signal: AbortSignal): Promise<MetaTestResult> {
+  const product: MetaProduct = "instagram_facebook";
+  const checks: ChannelAccountTest["checks"] = [];
+  const fail = (name: string, detail: string): MetaTestResult => { checks.push({ name, ok: false, detail }); return { ok: false, message: detail, checks }; };
+  const page = await graphCall<any>(product, secrets, "GET", "me", { query: { fields: "id,name,instagram_business_account" }, signal });
+  if (!page.ok) return fail("Facebook Page", `Facebook Page: ${page.message}`);
+  const pageId = String(page.data?.id ?? "");
+  const pageName = typeof page.data?.name === "string" ? page.data.name.trim().slice(0, 120) : "";
+  const linked = String(page.data?.instagram_business_account?.id ?? "");
+  if (!META_ID.test(pageId) || !META_ID.test(linked)) return fail("Facebook Page", "This isn't the access token of a Facebook Page linked to an Instagram account: paste the Page access token of the Facebook Page the venture's Instagram is linked to");
+  if (linked !== expected) return fail("Facebook Page", `${pageName ? `The Page ${pageName}` : "This Page"} is linked to Instagram account id ${linked}, not ${expected}: save ${linked} as the Instagram account id, or use the token of the Page linked to ${expected}`);
+  const account = await graphCall<any>(product, secrets, "GET", expected, { query: { fields: "id,username" }, signal });
+  const username = account.ok ? handle(account.data?.username) : undefined;
+  checks.push({ name: "Instagram account", ok: true, detail: `${username ? `@${username}` : `id ${expected}`}${pageName ? `, linked to the Page ${pageName}` : ""}` });
+  const subscribed = await graphCall<any>(product, secrets, "POST", `${pageId}/subscribed_apps`, { query: { subscribed_fields: "messages" }, signal });
+  if (!subscribed.ok || subscribed.data?.success !== true) return fail("Messages to the app", subscribed.ok ? "Meta didn't confirm that the Page's messages go to the app: press Test again" : `Messages to the app: ${subscribed.message}`);
+  checks.push({ name: "Messages to the app", ok: true, detail: "On: Meta sends the Page's Instagram messages to the app's webhook" });
+  checks.push({ name: "Webhook signature", ok: true, detail: "Meta signs each message with the app secret (App settings > Basic): it is checked when the first one arrives" });
+  return { ok: true, message: `Connected${username ? `: @${username}` : ""}. Nothing was sent.`, checks, ...(username ? { learned: { username } } : {}) };
+}
+
 async function sendInstagram(request: SendRequest, signal: AbortSignal): Promise<SendOutcome> {
   const { account, secrets } = request;
   const settings = (account.settings ?? {}) as Record<string, unknown>;
@@ -50,7 +131,10 @@ async function sendInstagram(request: SendRequest, signal: AbortSignal): Promise
   if (request.template) return { state: "failed", error: "Instagram has no message templates: answer within 24 hours of their last message, or from the Instagram app" };
   if (!request.body.trim()) return { state: "failed", error: "The message is empty" };
   if (Buffer.byteLength(request.body, "utf8") > MAX_TEXT_BYTES) return { state: "failed", error: "Instagram messages can be at most 1,000 bytes (about 1,000 letters, fewer with emoji or Hindi): shorten it" };
-  const answer = await graphCall<any>("instagram", secrets, "POST", `${accountId}/messages`, { body: { recipient: { id: recipient }, message: { text: request.body } }, signal });
+  const product = instagramProduct(settings);
+  // Facebook Login sends as the Page (its token is the Page's); the other logins send as the Instagram account.
+  const path = product === "instagram_facebook" ? "me/messages" : `${accountId}/messages`;
+  const answer = await graphCall<any>(product, secrets, "POST", path, { body: { recipient: { id: recipient }, message: { text: request.body } }, signal });
   if (!answer.ok) return { state: answer.kind, error: answer.message };
   const id = answer.data?.message_id;
   const from = typeof settings.username === "string" && settings.username ? `@${settings.username.replace(/^@/, "")}` : undefined;
@@ -58,12 +142,12 @@ async function sendInstagram(request: SendRequest, signal: AbortSignal): Promise
 }
 
 /**
- * The username and name behind an Instagram-scoped id (allowed once they have written to the account). Undefined when Instagram doesn't
- * say (a block, no consent, a network problem): the message then waits as a new conversation.
+ * The username and name behind an Instagram-scoped id (allowed once they have written to the account), asked on the host the account's
+ * login uses. Undefined when Instagram doesn't say (a block, no consent, a network problem): the message then waits as a new conversation.
  */
-export async function instagramProfile(secrets: MetaSecrets, igsid: string, signal?: AbortSignal): Promise<{ username?: string; name?: string } | undefined> {
+export async function instagramProfile(secrets: MetaSecrets, igsid: string, product: MetaProduct = "instagram", signal?: AbortSignal): Promise<{ username?: string; name?: string } | undefined> {
   if (!/^\d{5,40}$/.test(igsid)) return undefined;
-  const answer = await graphCall<any>("instagram", secrets, "GET", igsid, { query: { fields: "username,name" }, signal, timeoutMs: PROFILE_TIMEOUT_MS });
+  const answer = await graphCall<any>(product, secrets, "GET", igsid, { query: { fields: "username,name" }, signal, timeoutMs: PROFILE_TIMEOUT_MS });
   if (!answer.ok) return undefined;
   const username = typeof answer.data?.username === "string" && /^[A-Za-z0-9._]{1,30}$/.test(answer.data.username) ? answer.data.username : undefined;
   const name = typeof answer.data?.name === "string" && answer.data.name.trim() ? answer.data.name.trim().slice(0, 120) : undefined;

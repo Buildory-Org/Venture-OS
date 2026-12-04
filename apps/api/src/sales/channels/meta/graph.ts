@@ -1,11 +1,15 @@
-// A small client for Meta's Graph API, shared by the WhatsApp (graph.facebook.com) and Instagram (graph.instagram.com) providers, the
-// template listing and the webhook (docs/sales-channels.md sections 4 to 6). Every call sends the access token in the Authorization
-// header (never in the address, so it can't end up in a log line), WhatsApp calls add `appsecret_proof`, and every call gives up after
-// 20 seconds. Meta's errors come back as one plain sentence a person can act on; the token and the app secret are scrubbed from anything
+// A small client for Meta's Graph API, shared by the WhatsApp (graph.facebook.com) and Instagram providers (Unified Login on
+// graph.facebook.com, Instagram Login on graph.instagram.com), the template listing and the webhook (docs/sales-channels.md sections 4
+// to 6). Every call sends the access token in the Authorization header (never in the address, so it can't end up in a log line), calls
+// to graph.facebook.com add `appsecret_proof`, and every call gives up after 20 seconds. Meta's errors come back as one plain sentence a person can act on; the token and the app secret are scrubbed from anything
 // that comes back, in case Meta ever echoed them.
 import { createHmac, timingSafeEqual } from "node:crypto";
 
-export type MetaProduct = "whatsapp" | "instagram";
+/**
+ * `instagram`: Instagram API with Instagram Login (graph.instagram.com). `instagram_unified`: Instagram API with Unified Login, and
+ * `instagram_facebook`: Instagram API with Facebook Login (a Page access token), both on graph.facebook.com.
+ */
+export type MetaProduct = "whatsapp" | "instagram" | "instagram_unified" | "instagram_facebook";
 export type MetaSecrets = { accessToken?: string | undefined; appSecret?: string | undefined };
 
 export const DEFAULT_GRAPH_VERSION = "v25.0";
@@ -21,13 +25,20 @@ export function configureMeta(options: { graphVersion?: string | undefined }): v
 }
 export const currentGraphVersion = () => graphVersion;
 
-const HOST: Record<MetaProduct, string> = { whatsapp: "https://graph.facebook.com", instagram: "https://graph.instagram.com" };
+const HOST: Record<MetaProduct, string> = { whatsapp: "https://graph.facebook.com", instagram: "https://graph.instagram.com", instagram_unified: "https://graph.facebook.com", instagram_facebook: "https://graph.facebook.com" };
 /**
- * Whether calls carry `appsecret_proof`. Meta documents it for graph.facebook.com (WhatsApp); the Instagram API with Instagram Login
- * (graph.instagram.com) doesn't mention it, so Instagram calls rely on the token alone and the app secret only checks webhook signatures.
+ * Whether calls carry `appsecret_proof`. Meta documents it for graph.facebook.com (WhatsApp, and Instagram with Unified or Facebook Login,
+ * whose secret is the Meta app's own); the Instagram API with Instagram Login (graph.instagram.com) doesn't mention it, so those calls rely
+ * on the token alone and the app secret only checks webhook signatures.
  */
-const SENDS_PROOF: Record<MetaProduct, boolean> = { whatsapp: true, instagram: false };
-const LABEL: Record<MetaProduct, string> = { whatsapp: "Meta (WhatsApp)", instagram: "Instagram" };
+const SENDS_PROOF: Record<MetaProduct, boolean> = { whatsapp: true, instagram: false, instagram_unified: true, instagram_facebook: true };
+const LABEL: Record<MetaProduct, string> = { whatsapp: "Meta (WhatsApp)", instagram: "Instagram", instagram_unified: "Instagram", instagram_facebook: "Instagram" };
+
+/** The Graph product an Instagram account's settings call for: the login it names, else Instagram Login (accounts saved before the choice). */
+export function instagramProduct(settings: unknown): MetaProduct {
+  const login = (settings as { login?: unknown } | null | undefined)?.login;
+  return login === "unified" ? "instagram_unified" : login === "facebook" ? "instagram_facebook" : "instagram";
+}
 
 export const graphBase = (product: MetaProduct) => `${HOST[product]}/${graphVersion}`;
 
@@ -44,7 +55,7 @@ export function signatureMatches(rawBody: Buffer, header: string | undefined, ap
 }
 
 /** `failed`: Meta answered and said no (nothing happened). `uncertain`: no clear answer (network, timeout, Meta's own 5xx): it may have happened. */
-export type GraphFailure = { ok: false; kind: "failed" | "uncertain"; message: string; code?: number; status?: number };
+export type GraphFailure = { ok: false; kind: "failed" | "uncertain"; message: string; code?: number; subcode?: number; status?: number };
 export type GraphAnswer<T> = { ok: true; data: T } | GraphFailure;
 type CallOptions = { query?: Record<string, string>; body?: unknown; signal?: AbortSignal | undefined; timeoutMs?: number };
 
@@ -71,9 +82,10 @@ export async function graphCall<T = any>(product: MetaProduct, secrets: MetaSecr
   if (response.ok) return payload === undefined ? { ok: false, kind: "uncertain", message: `${LABEL[product]} answered with something that is not JSON`, status: response.status } : { ok: true, data: payload as T };
   const error = payload && typeof payload === "object" ? payload.error : undefined;
   const code = Number(error?.code);
+  const subcode = Number(error?.error_subcode);
   return {
     ok: false, kind: response.status >= 500 ? "uncertain" : "failed", message: scrub(metaErrorMessage(product, response.status, error), secrets), status: response.status,
-    ...(Number.isFinite(code) ? { code } : {}),
+    ...(Number.isFinite(code) ? { code } : {}), ...(Number.isFinite(subcode) ? { subcode } : {}),
   };
 }
 
@@ -116,16 +128,25 @@ const KNOWN: Readonly<Record<number, string>> = {
 /** One plain sentence for a Meta error (the `error` object of a failed Graph call, or a failed delivery's `errors[0]`). */
 export function metaErrorMessage(product: MetaProduct, status: number, error: any): string {
   const wa = product === "whatsapp";
+  const unified = product === "instagram_unified";
+  const facebook = product === "instagram_facebook";
   if (!error || typeof error !== "object") return status >= 500 ? `${LABEL[product]} had a problem on its side (HTTP ${status})` : `${LABEL[product]} refused the request (HTTP ${status})`;
   const code = Number(error.code);
   const subcode = Number(error.error_subcode);
   const raw = String(error.message ?? error.title ?? "").trim();
   const theirs = clip(String(error.error_data?.details ?? "").trim() || raw, 200);
-  if ([190, 102, 463, 467].includes(code)) return wa ? "Meta refused the access token: make a new permanent token for the system user" : "Instagram refused the access token: it has expired or was revoked. Make a new long-lived token and save it here";
+  if ([190, 102, 463, 467].includes(code)) {
+    if (wa) return "Meta refused the access token: make a new permanent token for the system user";
+    if (facebook) return "Instagram refused the access token: the Page's token was revoked or changed (a new password, or the app's access removed). Make a new Page access token for the Facebook Page linked to the account and save it here";
+    return unified ? "Instagram refused the access token: it was revoked or its configuration changed. Generate a new one on the Meta app's API setup with Unified login page and save it here"
+      : "Instagram refused the access token: it has expired or was revoked. Make a new long-lived token and save it here";
+  }
   if (/appsecret_proof/i.test(raw)) return "Meta refused the app secret: copy it again from the Meta app (App settings > Basic)";
-  if (code === 10 && subcode === 2534022) return "More than 24 hours have passed since they last wrote: answer from the Instagram app and mark it sent";
+  if (code === 10 && (subcode === 2534022 || subcode === 2018278)) return "More than 24 hours have passed since they last wrote: answer from the Instagram app and mark it sent";
   if (code === 3 || code === 10 || (code >= 200 && code <= 299) || code === 131005) {
-    return wa ? "Meta says the token is missing a permission: give the system user whatsapp_business_messaging and whatsapp_business_management on this WhatsApp Business account"
+    if (wa) return "Meta says the token is missing a permission: give the system user whatsapp_business_messaging and whatsapp_business_management on this WhatsApp Business account";
+    if (facebook) return "Instagram says the token is missing a permission, or the account doesn't share its messages: the Page token needs instagram_basic, instagram_manage_messages and pages_manage_metadata from someone who can message for the Page, and Allow access to messages must be on in the Instagram app (Settings > Messages and story replies > Message controls)";
+    return unified ? "Instagram says the token is missing a permission, or the account doesn't share its messages: the configuration needs instagram_basic and instagram_manage_messages, and Allow access to messages must be on in the Instagram app (Settings > Messages and story replies > Message controls)"
       : "Instagram says the token is missing a permission: it needs instagram_business_basic and instagram_business_manage_messages";
   }
   if (code === 100 && subcode === 33) return wa ? "Meta doesn't know that id, or the token can't see it: check the phone number id and the WhatsApp Business account id" : "Instagram doesn't know that id, or the token can't see it";

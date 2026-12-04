@@ -9,7 +9,7 @@ import { audit } from "../../../audit.js";
 import type { AppDocument, Database } from "../../../db.js";
 import { AppError } from "../../../errors.js";
 import { ACCOUNTS, openSecrets, type ChannelEnv } from "../accounts.js";
-import { deliveryErrorMessage, signatureMatches } from "./graph.js";
+import { deliveryErrorMessage, instagramProduct, signatureMatches } from "./graph.js";
 import { receiveMessage, type InboundMessage } from "./inbound.js";
 import { instagramProfile } from "./instagram.js";
 
@@ -174,7 +174,7 @@ export async function handleMetaDelivery(database: Database, env: Pick<ChannelEn
       const account = byInstagram.get(String(entry?.id ?? ""));
       if (!account) continue;
       const accountIgId = String(account.settings?.instagramAccountId ?? "");
-      const lookup = (igsid: string) => instagramProfile(openSecrets(env, account), igsid);
+      const lookup = (igsid: string) => instagramProfile(openSecrets(env, account), igsid, instagramProduct(account.settings));
       const messages = list(entry?.messaging).map((event) => instagramMessage(event, accountIgId)).filter((message): message is InboundMessage => Boolean(message)).sort((a, b) => a.at.getTime() - b.at.getTime());
       for (const message of messages) {
         try { await receiveMessage(database, account, message, lookup); processed.messages += 1; } catch (error) { processed.failed += 1; await recordFailure(database, account, "message", error); }

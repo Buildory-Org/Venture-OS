@@ -31,13 +31,15 @@ export const MAX_MAILBOXES_PER_PERSON = 10;
 const SETTINGS: Record<ChannelKind, z.ZodType> = { email: emailAccountSettingsSchema, whatsapp: whatsappAccountSettingsSchema, instagram: instagramAccountSettingsSchema, linkedin: linkedinAccountSettingsSchema };
 const SECRETS: Record<ChannelKind, z.ZodType | null> = { email: emailAccountSecretsSchema.partial().strict(), whatsapp: metaAccountSecretsSchema.partial().strict(), instagram: metaAccountSecretsSchema.partial().strict(), linkedin: null };
 /** The settings that decide where the app connects (changing one means the connection has to be tested again). */
-const CONNECTION_FIELDS: Record<ChannelKind, readonly string[]> = { email: ["address", "username", "smtp", "imap"], whatsapp: ["phoneNumberId", "businessAccountId"], instagram: ["instagramAccountId"], linkedin: ["profileUrl"] };
+const CONNECTION_FIELDS: Record<ChannelKind, readonly string[]> = { email: ["address", "username", "smtp", "imap"], whatsapp: ["phoneNumberId", "businessAccountId"], instagram: ["instagramAccountId", "login"], linkedin: ["profileUrl"] };
 const NAMES: Record<ChannelKind, string> = { email: "mailbox", whatsapp: "WhatsApp number", instagram: "Instagram account", linkedin: "LinkedIn profile" };
 const DUPLICATE: Record<ChannelKind, string> = {
   email: "You have already connected this mailbox", whatsapp: "This WhatsApp number is already connected in this workspace", instagram: "This Instagram account is already connected in this workspace", linkedin: "This LinkedIn profile is already connected",
 };
 /** What the webhook-based tests may learn about the account and keep in its settings (the number Meta shows, the Instagram username). */
 const LEARNED: Partial<Record<ChannelKind, readonly string[]>> = { whatsapp: ["displayNumber"], instagram: ["username"] };
+/** Choices a change keeps when it doesn't name them (a form from before the choice existed sends settings without it). */
+const KEPT: Partial<Record<ChannelKind, readonly string[]>> = { instagram: ["login"] };
 
 const isDuplicate = (error: unknown) => (error as { code?: number }).code === 11000;
 const unique = (ids: readonly string[]) => [...new Set(ids)];
@@ -156,6 +158,7 @@ export function salesChannelRoutes(database: Database, config: AppConfig): Route
     if (input.settings !== undefined) {
       const settings = SETTINGS[kind].parse(raw.settings) as Record<string, unknown>;
       const before = (account.settings ?? {}) as Record<string, unknown>;
+      for (const field of KEPT[kind] ?? []) if (settings[field] === undefined && before[field] !== undefined) settings[field] = before[field];
       reconnect = CONNECTION_FIELDS[kind].some((field) => !same(settings[field], before[field]));
       // What a test learned (the WhatsApp number's display name, the Instagram username) stays unless the change names it.
       for (const field of LEARNED[kind] ?? []) if (settings[field] === undefined && before[field] !== undefined && !reconnect) settings[field] = before[field];

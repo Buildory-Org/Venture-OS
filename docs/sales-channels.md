@@ -415,16 +415,46 @@ in the `Authorization` header and `appsecret_proof` (HMAC-SHA256 of the token wi
   body values alone can't fill them: templates with an image/video/document header, a value in the header or a button link, code buttons, and
   the authentication (login code) category.
 
-## 5. Instagram (Instagram API with Instagram Login)
+## 5. Instagram (Facebook Login, Unified Login or Instagram Login)
 
-Graph base `https://graph.instagram.com/<META_GRAPH_VERSION>`. Settings: `instagramAccountId`, `username`. Secrets: the Instagram user
-`accessToken` (long-lived) and the Instagram app's `appSecret` (it signs the webhooks).
+An Instagram account's `settings.login` says how its Meta app reaches it (`packages/contracts/src/sales-channels.ts`, `INSTAGRAM_LOGINS`):
 
-- **Test**: `GET /me?fields=user_id,username` (the id must equal `instagramAccountId`; stores `username`).
-- **Send** (replies only, within 24 hours of the person's last message): `POST /<instagramAccountId>/messages`
-  `{ recipient: { id: <IGSID> }, message: { text } }`.
+- `facebook`: **Instagram API with Facebook Login** (legacy: new Meta apps don't show it). The professional account is linked to a Facebook Page, and the token is that Page's
+  access token (one made from a long-lived user token doesn't expire). Graph base `https://graph.facebook.com/<META_GRAPH_VERSION>`, calls
+  carry `appsecret_proof`; the app secret is the Meta app's own (App settings > Basic), which also signs the webhooks. Permissions:
+  `instagram_basic`, `instagram_manage_messages`, `pages_manage_metadata`, `pages_show_list`, from someone who can message for the Page.
+- `unified`: **Instagram API with Unified Login** (the Add Instagram form's default), the only setup Meta offers newer apps ("Newly created apps can't set up the Instagram API
+  with Instagram Login", Meta's migration guide). Graph base `https://graph.facebook.com/<META_GRAPH_VERSION>`, calls carry
+  `appsecret_proof`. The token is a business-integration system-user token (the configuration preview shows when it expires) from the app's "API setup with Unified login"
+  configuration; the app secret is the Meta app's own (App settings > Basic), which also signs the webhooks. Its tokens don't work on
+  graph.instagram.com.
+- `instagram` (or no value: accounts saved before the choice existed): **Instagram API with Instagram Login**, older apps. Graph base
+  `https://graph.instagram.com/<META_GRAPH_VERSION>`, no `appsecret_proof`. Secrets: the Instagram user `accessToken` (long-lived) and the
+  Instagram app's `appSecret` (it signs the webhooks).
+
+Settings: `instagramAccountId`, `login`, `username` (learned by the test). Changing the id or the login means testing again.
+
+- **Test**, Facebook Login: `GET /me?fields=id,name,instagram_business_account` (with a Page token `/me` is the Page): its linked account
+  must be `instagramAccountId` (otherwise the message names the id it is linked to). `GET /<instagramAccountId>?fields=id,username` reads
+  the username (best effort). Then `POST /<pageId>/subscribed_apps?subscribed_fields=messages` (idempotent): Meta sends the Page's
+  Instagram messages to the webhook only once the Page is subscribed. Nothing is sent to anyone.
+- **Test**, Unified Login: `GET /<instagramAccountId>?fields=id,username` (with a system-user token `/me` is the system user, not the
+  account). When the token can't see that id, `GET /me/assigned_instagram_accounts?fields=id,username` names the accounts it can, so the
+  person can fix the id. Then `POST /<instagramAccountId>/subscribed_apps?subscribed_fields=messages` (idempotent): Meta sends an account's
+  messages to the webhook only once it is subscribed. Stores `username`. Nothing is sent to anyone.
+- **Test**, Instagram Login: `GET /me?fields=user_id,username` (the id must equal `instagramAccountId`; stores `username`).
+- **Send** (replies only, within 24 hours of the person's last message): Facebook Login `POST /me/messages` (as the Page), the other logins
+  `POST /<instagramAccountId>/messages`; body `{ recipient: { id: <IGSID> }, message: { text } }` (text up to 1,000 bytes), answer
+  `{ recipient_id, message_id }`. Outside the window Meta answers code 10, subcode 2534022
+  (or 2018278): "answer from the Instagram app".
+- **Sender's profile** (a new conversation's name): `GET /<IGSID>?fields=username,name` on the account's host; allowed once they wrote.
+- Facebook and Unified Login need "Allow access to messages" on in the Instagram app (Settings > Messages and story replies > Message controls),
+  else Meta answers `(#200)`.
 - First messages to someone who hasn't written are not sent by the app (Meta's rules): the draft reader offers "Open Instagram, copy the
   message" and Mark sent, like LinkedIn.
+- Meta sends webhooks only for a published (Live) app; messages from people with no role on the app may also need Advanced Access
+  (App Review) for `instagram_basic` and `instagram_manage_messages`. The webhook payload is the same for every login (`object:
+  "instagram"`, `entry[].id` the account id, `entry[].messaging[]`).
 
 ## 6. Meta webhook (WhatsApp and Instagram)
 
@@ -505,3 +535,19 @@ daily cap (15 by default) counts these. No automation, no logged-in scraping.
 4. In the Meta app's Webhooks settings: callback URL and verify token from the account card; subscribe to `messages` (WhatsApp) or `messages`
    (Instagram).
 5. Message templates for first messages and follow-ups after 24 hours are created and approved in WhatsApp Manager.
+
+Instagram through a Facebook Page (Facebook Login, legacy but working): link the Instagram account to the Page → Meta app > Instagram >
+API setup with Facebook login (it has no token button) → Graph API Explorer: pick the app, add `instagram_basic`,
+`instagram_manage_messages`, `pages_manage_metadata`, `pages_show_list`, `business_management`, Generate Access Token, allow the Page →
+Access Token Debugger: Extend Access Token → Explorer with the extended token: `GET me/accounts`, copy the Page's `access_token` (doesn't
+expire) → Allow access to messages in the Instagram app → in Venture OS choose **Facebook login**, paste the account id, the Page token and
+the app secret (App settings > Basic), press Test (it subscribes the Page's messages) → Configure webhooks on the same setup page.
+
+Instagram on a newer Meta app (Unified Login, the default): the app must be owned by a business portfolio → Use cases > Manage messaging
+& content on Instagram > Customize > API setup with Unified login → Configure your app: create a configuration (`instagram_basic`,
+`instagram_manage_messages`), use it, save an HTTPS redirect URL → Generate access tokens: Add account (the Instagram account accepts the
+tester invite on instagram.com, Settings > Website permissions > Apps and websites) → Generate token (shown once) → Allow access to messages
+in the Instagram app → in Venture OS choose **Unified login**, paste the account id, the token and the app secret (App settings > Basic),
+press Test (it subscribes the account's messages) → Configure webhooks on the same setup page: callback URL, verify token, `messages`.
+Messages from people with no role on the app need the app Live with Advanced Access (App Review).
+The Add Instagram form shows these steps (`metaStepsFor` in `apps/web/src/components/sales/channel-model.ts`).

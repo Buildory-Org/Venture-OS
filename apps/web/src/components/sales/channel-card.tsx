@@ -1,7 +1,7 @@
 "use client";
 import { useId, useState } from "react";
 import clsx from "clsx";
-import type { ChannelAccount, ChannelAccountTest } from "@venture-studio/contracts";
+import type { ChannelAccount, ChannelAccountTest, InstagramLogin } from "@venture-studio/contracts";
 import { Check, ChevronDown, CircleAlert, Edit, Info } from "@/components/ui/icons";
 import { toast } from "@/components/ui/toast";
 import { describeError } from "@/lib/errors";
@@ -9,7 +9,7 @@ import { ActionLabel, Badge, Notice, primaryClass, secondaryClass } from "@/comp
 import { deleteChannelAccount, testChannelAccount, updateChannelAccount } from "@/lib/sales-channels-api";
 import { ChannelTile } from "./draft-shared";
 import { Trash } from "./draft-icons";
-import { accountLine, emailSettingsOf, isPersonalKind, KIND_NAME, META_STEPS, statusOf } from "./channel-model";
+import { accountLine, emailSettingsOf, instagramSettingsOf, isPersonalKind, KIND_NAME, metaStepsFor, statusOf } from "./channel-model";
 import { CopyRow } from "./channel-form-parts";
 import { useSalesShell } from "./sales-context";
 import { timeAgo } from "./sales-ui";
@@ -124,12 +124,12 @@ export function ChannelCard({ account, mine, onEdit, onChanged }: { account: Cha
       <div className="mt-3 flex flex-wrap gap-2"><button type="button" onClick={remove} disabled={busy === "remove"} className={dangerClass}><ActionLabel busy={busy === "remove"} busyText="Removing…" idle="Remove" /></button><button type="button" onClick={() => setConfirming(false)} className={secondaryClass}>Keep it</button></div>
     </div>}
 
-    {meta && account.canManage && <MetaSetup kind={meta} webhook={account.webhook} defaultOpen={account.status !== "connected"} />}
+    {meta && account.canManage && <MetaSetup kind={meta} login={instagramSettingsOf(account)?.login} webhook={account.webhook} defaultOpen={account.status !== "connected"} />}
   </li>;
 }
 
 /** The Meta side of a WhatsApp number or Instagram account: the webhook details to paste and the steps. Folded away once it is connected. */
-function MetaSetup({ kind, webhook, defaultOpen }: { kind: "whatsapp" | "instagram"; webhook: ChannelAccount["webhook"]; defaultOpen: boolean }) {
+function MetaSetup({ kind, login, webhook, defaultOpen }: { kind: "whatsapp" | "instagram"; login?: InstagramLogin | undefined; webhook: ChannelAccount["webhook"]; defaultOpen: boolean }) {
   const [open, setOpen] = useState(defaultOpen);
   const panelId = useId();
   return <div className="mt-4 border-t border-neutral-100 pt-2">
@@ -139,7 +139,7 @@ function MetaSetup({ kind, webhook, defaultOpen }: { kind: "whatsapp" | "instagr
     {open && <div id={panelId} className="vso-fade-enter mt-2 space-y-3">
       {webhook && <><CopyRow label="Callback URL" value={webhook.url} /><CopyRow label="Verify token" value={webhook.verifyToken} /></>}
       {webhook && !webhook.url.startsWith("https://") && <p className="rounded-xl bg-warning-surface p-3 text-xs leading-5 text-warning-text">Meta only calls public https addresses. This server&apos;s address is not one, so replies and ticks won&apos;t arrive here until it runs on its public address.</p>}
-      <ol className="list-decimal space-y-2 rounded-xl bg-neutral-50 p-3 pl-8 text-xs leading-5 text-neutral-600 marker:font-semibold marker:text-neutral-400">{META_STEPS[kind].map((step) => <li key={step} className="pl-1">{step}</li>)}</ol>
+      <ol className="list-decimal space-y-2 rounded-xl bg-neutral-50 p-3 pl-8 text-xs leading-5 text-neutral-600 marker:font-semibold marker:text-neutral-400">{metaStepsFor(kind, login).map((step) => <li key={step} className="pl-1">{step}</li>)}</ol>
     </div>}
   </div>;
 }

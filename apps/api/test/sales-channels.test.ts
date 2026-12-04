@@ -195,6 +195,7 @@ test("connecting accounts: secrets never come back, who may connect, see and cha
 test("testing a connection: the result is stored, nothing is called without a readable secret, a test may teach the settings, 5 a minute", { skip }, async () => {
   const email = standIn("email");
   const whatsapp = standIn("whatsapp");
+  const instagram = standIn("instagram");
   try {
     await withSalesApp(async ({ api, db }) => {
       const { expect, texts } = caller(api);
@@ -227,6 +228,26 @@ test("testing a connection: the result is stored, nothing is called without a re
       const kept = (await db.collection("sales_channel_accounts").findOne({ _id: number.id }))!;
       assert.deepEqual([kept.status, kept.settings.displayNumber, kept.settings.other], ["connected", "+91 98765 43210", undefined]);
 
+      // An Instagram account keeps how its Meta app reaches it (Unified login or Instagram login); changing it means testing again.
+      const igInput = { kind: "instagram", label: "Alpha Instagram", ventureIds: ["venture-a"], defaultFor: ["venture-a"], settings: { instagramAccountId: "17841400000000", login: "unified" }, secrets: { accessToken: TOKEN, appSecret: APP_SECRET } };
+      await expect(400, "POST", "/sales/channels", "lead", { ...igInput, settings: { instagramAccountId: "17841400000000", login: "messenger" } });
+      const insta = account((await expect(201, "POST", "/sales/channels", "lead", igInput)).body);
+      instagram.state.test = async () => ({ ok: true, message: "Connected: @alpha.studio. Nothing was sent.", checks: [], learned: { username: "alpha.studio" } });
+      await expect(200, "POST", `/sales/channels/${insta.id}/test`, "lead");
+      const unified = (await db.collection("sales_channel_accounts").findOne({ _id: insta.id }))!;
+      assert.deepEqual([unified.status, unified.settings.login, unified.settings.username], ["connected", "unified", "alpha.studio"]);
+      await expect(200, "PATCH", `/sales/channels/${insta.id}`, "lead", { label: "Alpha IG" });
+      assert.equal((await db.collection("sales_channel_accounts").findOne({ _id: insta.id }))!.status, "connected", "a new name needs no new test");
+      // Settings sent without the choice (a page from before it existed) keep it.
+      await expect(200, "PATCH", `/sales/channels/${insta.id}`, "lead", { settings: { instagramAccountId: "17841400000000" } });
+      const keptLogin = (await db.collection("sales_channel_accounts").findOne({ _id: insta.id }))!;
+      assert.deepEqual([keptLogin.status, keptLogin.settings.login, keptLogin.settings.username], ["connected", "unified", "alpha.studio"]);
+      await expect(200, "PATCH", `/sales/channels/${insta.id}`, "lead", { settings: { instagramAccountId: "17841400000000", login: "instagram" } });
+      const switched = (await db.collection("sales_channel_accounts").findOne({ _id: insta.id }))!;
+      assert.deepEqual([switched.status, switched.settings.login, switched.settings.username], ["not_tested", "instagram", undefined]);
+      await expect(200, "PATCH", `/sales/channels/${insta.id}`, "lead", { settings: { instagramAccountId: "17841400000000", login: "facebook" } });
+      assert.equal((await db.collection("sales_channel_accounts").findOne({ _id: insta.id }))!.settings.login, "facebook");
+
       // Five tests a minute per person (eleven tries always span a full window).
       let limited: Reply | undefined;
       for (let index = 0; index < 11 && !limited; index++) {
@@ -239,7 +260,7 @@ test("testing a connection: the result is stored, nothing is called without a re
       assert.ok(audits.every((event) => Object.keys(event.metadata).sort().join() === "kind,ok"));
       for (const text of texts) assertNoSecrets(text, "an answer");
     }, "channels_test_route");
-  } finally { email.restore(); whatsapp.restore(); }
+  } finally { email.restore(); whatsapp.restore(); instagram.restore(); }
 });
 
 test("sending a draft through a mailbox: sent and logged, replayed, failed and given back, unclear and settled both ways", { skip }, async () => {

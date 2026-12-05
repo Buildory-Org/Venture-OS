@@ -389,6 +389,7 @@ test("Instagram with Unified login: graph.facebook.com with appsecret_proof; the
     const unsubscribed = await instagramProvider.test(doc as any, secrets, signal());
     assert.equal(unsubscribed.ok, false);
     assert.match(unsubscribed.message, /^Messages to the app: .*instagram_manage_messages/);
+    assert.ok(!unsubscribed.checks.at(-1)!.detail!.startsWith("Messages to the app"), "Unified login: a check's detail doesn't repeat its name");
 
     // A sender's profile is asked on graph.facebook.com too.
     meta.answer((request) => request.url.pathname === "/v25.0/5550001" ? Response.json({ username: "some.one", name: "Some One" }) : undefined);
@@ -398,7 +399,7 @@ test("Instagram with Unified login: graph.facebook.com with appsecret_proof; the
   } finally { meta.restore(); }
 });
 
-test("Instagram with Facebook login: the Page token on graph.facebook.com; the test checks the Page's linked account and subscribes the Page; replies go to /me/messages", async () => {
+test("Instagram with Facebook login: the Page token on graph.facebook.com; the test checks the Page's linked account and subscribes the Page to the app (feed, never Messenger's messages); replies go to /me/messages", async () => {
   configureMeta({ graphVersion: "v25.0" });
   const meta = standInMeta();
   const doc = { ...IG_DOC, settings: { instagramAccountId: IG_ID, login: "facebook", username: "alpha.studio" } };
@@ -422,11 +423,19 @@ test("Instagram with Facebook login: the Page token on graph.facebook.com; the t
     meta.answer(() => Response.json({ error: { message: "(#200) Requires pages_manage_metadata", code: 200 } }, { status: 403 }));
     assert.match((await send(instagramProvider, { account: doc, secrets, to: "5550001", body: "Hello" }) as any).error, /pages_manage_metadata.*Allow access to messages/);
 
-    // The test: the Page behind the token, its linked account, the username, then the Page subscribed.
+    // The test: the Page behind the token, its linked account, the username, the token's app, whether the Page is subscribed to it, then
+    // (not yet) the Page subscribed with `feed`. A Page's `messages` field is Messenger's: Meta refuses it without pages_messaging.
+    const APP_ID = "1730780478617578";
+    let pageApps: unknown[] = [];
     meta.answer((request) => {
       if (where(request) === "GET https://graph.facebook.com/v25.0/me") return Response.json({ id: PAGE_ID, name: "Vice City Fails", instagram_business_account: { id: IG_ID } });
       if (where(request) === `GET https://graph.facebook.com/v25.0/${IG_ID}`) return Response.json({ id: IG_ID, username: "alpha.studio" });
-      if (where(request) === `POST https://graph.facebook.com/v25.0/${PAGE_ID}/subscribed_apps`) return Response.json({ success: true });
+      if (where(request) === "GET https://graph.facebook.com/v25.0/app") return Response.json({ id: APP_ID, name: "Clipping" });
+      if (where(request) === `GET https://graph.facebook.com/v25.0/${PAGE_ID}/subscribed_apps`) return Response.json({ data: pageApps });
+      if (where(request) === `POST https://graph.facebook.com/v25.0/${PAGE_ID}/subscribed_apps`) {
+        if (request.url.searchParams.get("subscribed_fields") === "messages") return Response.json({ error: { message: "(#200) To subscribe to the messages field, one of these permissions is needed: pages_messaging", code: 200 } }, { status: 403 });
+        return Response.json({ success: true });
+      }
       return undefined;
     });
     let before = meta.calls.length;
@@ -434,12 +443,26 @@ test("Instagram with Facebook login: the Page token on graph.facebook.com; the t
     assert.equal(passed.ok, true, passed.message);
     assert.deepEqual(passed.learned, { username: "alpha.studio" });
     assert.match(passed.checks[0].detail, /@alpha\.studio, linked to the Page Vice City Fails/);
-    const testCalls = meta.calls.slice(before);
-    assert.deepEqual(testCalls.map(where), ["GET https://graph.facebook.com/v25.0/me", `GET https://graph.facebook.com/v25.0/${IG_ID}`, `POST https://graph.facebook.com/v25.0/${PAGE_ID}/subscribed_apps`]);
+    assert.match(passed.checks[1].detail, /^On: the Page is subscribed to the app Clipping/);
+    let testCalls = meta.calls.slice(before);
+    assert.deepEqual(testCalls.map(where), ["GET https://graph.facebook.com/v25.0/me", `GET https://graph.facebook.com/v25.0/${IG_ID}`, "GET https://graph.facebook.com/v25.0/app", `GET https://graph.facebook.com/v25.0/${PAGE_ID}/subscribed_apps`, `POST https://graph.facebook.com/v25.0/${PAGE_ID}/subscribed_apps`]);
     assert.equal(testCalls[0]!.url.searchParams.get("fields"), "id,name,instagram_business_account");
-    assert.equal(testCalls[2]!.url.searchParams.get("subscribed_fields"), "messages");
+    assert.equal(testCalls[4]!.url.searchParams.get("subscribed_fields"), "feed");
     assert.ok(testCalls.every((request) => request.url.searchParams.get("appsecret_proof") === appsecretProof(IGF_TOKEN, IGF_APP_SECRET)));
     assert.ok(!meta.calls.some((request) => request.url.hostname === "graph.instagram.com"));
+    // Already subscribed to this app: left as it is (no POST that could change its fields).
+    pageApps = [{ id: APP_ID, name: "Clipping" }];
+    before = meta.calls.length;
+    const kept = await instagramProvider.test(doc as any, secrets, signal()) as any;
+    assert.equal(kept.ok, true, kept.message);
+    assert.ok(meta.calls.slice(before).every((request) => request.method === "GET"));
+    // Only another app is subscribed: this app is added.
+    pageApps = [{ id: "999999999999999", name: "Other" }];
+    before = meta.calls.length;
+    assert.equal((await instagramProvider.test(doc as any, secrets, signal())).ok, true);
+    testCalls = meta.calls.slice(before);
+    assert.equal(testCalls.at(-1)!.method, "POST");
+    assert.equal(testCalls.at(-1)!.url.searchParams.get("subscribed_fields"), "feed");
 
     // A username the account won't give still connects (it is only a label).
     meta.answer((request) => where(request) === "GET https://graph.facebook.com/v25.0/me" ? Response.json({ id: PAGE_ID, name: "Vice City Fails", instagram_business_account: { id: IG_ID } }) : request.method === "POST" ? Response.json({ success: true }) : undefined);
@@ -456,13 +479,22 @@ test("Instagram with Facebook login: the Page token on graph.facebook.com; the t
     // A user token, or a Page with no Instagram account: told to use the Page token.
     meta.answer((request) => where(request) === "GET https://graph.facebook.com/v25.0/me" ? Response.json({ id: "10000000001", name: "Someone" }) : undefined);
     assert.match((await instagramProvider.test(doc as any, secrets, signal())).message, /isn't the access token of a Facebook Page linked to an Instagram account/);
+    // A person's own token (pasted from the Explorer's Access Token box): Meta has no such field on a person. Said plainly.
+    meta.answer((request) => where(request) === "GET https://graph.facebook.com/v25.0/me" ? Response.json({ error: { message: "(#100) Tried accessing nonexisting field (instagram_business_account) on node type (User)", type: "OAuthException", code: 100 } }, { status: 400 }) : undefined);
+    const personal = await instagramProvider.test(doc as any, secrets, signal());
+    assert.equal(personal.ok, false);
+    assert.match(personal.message, /^This is a person's or system user's access token, not a Facebook Page's: .*me\/accounts/);
     meta.answer(() => Response.json({ error: { message: "Error validating access token", code: 190 } }, { status: 400 }));
-    assert.match((await instagramProvider.test(doc as any, secrets, signal())).message, /^Facebook Page: .*new Page access token/);
+    const refused = await instagramProvider.test(doc as any, secrets, signal());
+    assert.match(refused.message, /^Facebook Page: Meta refused the Page's access token.*new Page access token/);
+    // The card lists "<name>: <detail>": a detail never repeats its check's name.
+    assert.ok(!refused.checks[0]!.detail!.startsWith("Facebook Page"), refused.checks[0]!.detail);
     // Meta refuses the Page subscription (missing pages_manage_metadata): not connected, with the reason.
     meta.answer((request) => request.method === "GET" ? (request.url.pathname.endsWith("/me") ? Response.json({ id: PAGE_ID, name: "Vice City Fails", instagram_business_account: { id: IG_ID } }) : Response.json({ id: IG_ID, username: "alpha.studio" })) : Response.json({ error: { message: "(#200) Requires pages_manage_metadata", code: 200 } }, { status: 403 }));
     const unsubscribed = await instagramProvider.test(doc as any, secrets, signal());
     assert.equal(unsubscribed.ok, false);
     assert.match(unsubscribed.message, /^Messages to the app: .*pages_manage_metadata/);
+    assert.ok(!unsubscribed.checks.at(-1)!.detail!.startsWith("Messages to the app"));
 
     // A sender's profile is asked with the Page token on graph.facebook.com.
     meta.answer((request) => request.url.pathname === "/v25.0/5550001" ? Response.json({ username: "some.one", name: "Some One" }) : undefined);

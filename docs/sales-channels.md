@@ -435,9 +435,14 @@ An Instagram account's `settings.login` says how its Meta app reaches it (`packa
 Settings: `instagramAccountId`, `login`, `username` (learned by the test). Changing the id or the login means testing again.
 
 - **Test**, Facebook Login: `GET /me?fields=id,name,instagram_business_account` (with a Page token `/me` is the Page): its linked account
-  must be `instagramAccountId` (otherwise the message names the id it is linked to). `GET /<instagramAccountId>?fields=id,username` reads
-  the username (best effort). Then `POST /<pageId>/subscribed_apps?subscribed_fields=messages` (idempotent): Meta sends the Page's
-  Instagram messages to the webhook only once the Page is subscribed. Nothing is sent to anyone.
+  must be `instagramAccountId` (otherwise the message names the id it is linked to). A person's or system user's token is not a Page:
+  Meta answers `(#100) Tried accessing nonexisting field (instagram_business_account)`, and the test says to paste the Page's
+  `access_token` from `GET me/accounts`. `GET /<instagramAccountId>?fields=id,username` reads the username (best effort). Then the Page
+  must be subscribed to the app, or Meta never sends its Instagram messages: `GET /app` (the token's app) and
+  `GET /<pageId>/subscribed_apps`; if the app is already there it is left as it is, else `POST /<pageId>/subscribed_apps?subscribed_fields=feed`.
+  Never `subscribed_fields=messages`: on a Page that is Messenger's field and Meta refuses it without `pages_messaging` ("(#200) To
+  subscribe to the messages field, one of these permissions is needed: pages_messaging"); Meta's Page reference says Instagram webhooks
+  can't be set through `subscribed_fields`. The Instagram `messages` field is chosen in the Meta app's webhook settings. Nothing is sent.
 - **Test**, Unified Login: `GET /<instagramAccountId>?fields=id,username` (with a system-user token `/me` is the system user, not the
   account). When the token can't see that id, `GET /me/assigned_instagram_accounts?fields=id,username` names the accounts it can, so the
   person can fix the id. Then `POST /<instagramAccountId>/subscribed_apps?subscribed_fields=messages` (idempotent): Meta sends an account's
@@ -541,7 +546,8 @@ API setup with Facebook login (it has no token button) → Graph API Explorer: p
 `instagram_manage_messages`, `pages_manage_metadata`, `pages_show_list`, `business_management`, Generate Access Token, allow the Page →
 Access Token Debugger: Extend Access Token → Explorer with the extended token: `GET me/accounts`, copy the Page's `access_token` (doesn't
 expire) → Allow access to messages in the Instagram app → in Venture OS choose **Facebook login**, paste the account id, the Page token and
-the app secret (App settings > Basic), press Test (it subscribes the Page's messages) → Configure webhooks on the same setup page.
+the app secret (App settings > Basic), press Test (it subscribes the Page to the app) → the app's Instagram webhook settings (Instagram > API setup with Unified login >
+Configure webhooks; the Facebook login page has no form): callback URL, verify token, `messages`.
 
 Instagram on a newer Meta app (Unified Login, the default): the app must be owned by a business portfolio → Use cases > Manage messaging
 & content on Instagram > Customize > API setup with Unified login → Configure your app: create a configuration (`instagram_basic`,

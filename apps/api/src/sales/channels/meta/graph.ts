@@ -137,7 +137,7 @@ export function metaErrorMessage(product: MetaProduct, status: number, error: an
   const theirs = clip(String(error.error_data?.details ?? "").trim() || raw, 200);
   if ([190, 102, 463, 467].includes(code)) {
     if (wa) return "Meta refused the access token: make a new permanent token for the system user";
-    if (facebook) return "Instagram refused the access token: the Page's token was revoked or changed (a new password, or the app's access removed). Make a new Page access token for the Facebook Page linked to the account and save it here";
+    if (facebook) return "Meta refused the Page's access token: it was revoked or changed (a new password, or the app's access removed). Make a new Page access token for the Facebook Page linked to the account and save it here";
     return unified ? "Instagram refused the access token: it was revoked or its configuration changed. Generate a new one on the Meta app's API setup with Unified login page and save it here"
       : "Instagram refused the access token: it has expired or was revoked. Make a new long-lived token and save it here";
   }
@@ -145,7 +145,7 @@ export function metaErrorMessage(product: MetaProduct, status: number, error: an
   if (code === 10 && (subcode === 2534022 || subcode === 2018278)) return "More than 24 hours have passed since they last wrote: answer from the Instagram app and mark it sent";
   if (code === 3 || code === 10 || (code >= 200 && code <= 299) || code === 131005) {
     if (wa) return "Meta says the token is missing a permission: give the system user whatsapp_business_messaging and whatsapp_business_management on this WhatsApp Business account";
-    if (facebook) return "Instagram says the token is missing a permission, or the account doesn't share its messages: the Page token needs instagram_basic, instagram_manage_messages and pages_manage_metadata from someone who can message for the Page, and Allow access to messages must be on in the Instagram app (Settings > Messages and story replies > Message controls)";
+    if (facebook) return "Meta says the token is missing a permission, or the account doesn't share its messages: the Page token needs instagram_basic, instagram_manage_messages and pages_manage_metadata from someone who can message for the Page, and Allow access to messages must be on in the Instagram app (Settings > Messages and story replies > Message controls)";
     return unified ? "Instagram says the token is missing a permission, or the account doesn't share its messages: the configuration needs instagram_basic and instagram_manage_messages, and Allow access to messages must be on in the Instagram app (Settings > Messages and story replies > Message controls)"
       : "Instagram says the token is missing a permission: it needs instagram_business_basic and instagram_business_manage_messages";
   }
@@ -155,7 +155,8 @@ export function metaErrorMessage(product: MetaProduct, status: number, error: an
   if (known) return known;
   const codeNote = Number.isFinite(code) && code > 0 ? ` (code ${code})` : "";
   if (status >= 500) return `${LABEL[product]} had a problem on its side${theirs ? `: ${theirs}` : ""}${codeNote}`;
-  return `${wa ? "Meta" : "Instagram"} refused it${theirs ? `: ${theirs}` : ""}${codeNote}`;
+  // graph.facebook.com answers for WhatsApp, Unified and Facebook login (Meta); graph.instagram.com for Instagram login.
+  return `${product === "instagram" ? "Instagram" : "Meta"} refused it${theirs ? `: ${theirs}` : ""}${codeNote}`;
 }
 
 /** Why a WhatsApp message Meta accepted was not delivered (a `failed` status), in plain words: known codes, else Meta's own title. */

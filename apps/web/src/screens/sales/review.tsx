@@ -6,7 +6,7 @@ import { Check, Clock3, Inbox, Info, RotateCcw, Sparkles } from "@/components/ui
 import { EmptyState } from "@/components/ui/empty-state";
 import { SlidingTabs } from "@/components/ui/sliding-tabs";
 import { toast } from "@/components/ui/toast";
-import { Notice, Panel } from "@/components/studio/primitives";
+import { Notice, Panel, primaryClass } from "@/components/studio/primitives";
 import { describeError } from "@/lib/errors";
 import { getDraft, listPlays, listReviewDrafts, type ReviewDraft } from "@/lib/sales-api";
 import { isRouteMissing } from "@/lib/sales-channels-api";
@@ -15,7 +15,7 @@ import { DraftVersions, type DraftChange } from "@/components/sales/draft-reader
 import { isOpenDraft, isVersioned, sortVersions, versionRank } from "@/components/sales/draft-plan";
 import { AskClaude } from "@/components/sales/ask-claude";
 import { approvalOf, canApprove, kbdClass, typingTarget, useIsDesktop, useQueryParam, useSalesLoad, useVentureSettings } from "@/components/sales/draft-shared";
-import { canHead, canWorkLead, CHANNEL_LABELS, plural } from "@/components/sales/sales-ui";
+import { canHead, canWorkLead, CHANNEL_LABELS, number, plural } from "@/components/sales/sales-ui";
 import { useSalesShell } from "@/components/sales/sales-context";
 import { useSalesOverview } from "@/components/sales/overview-context";
 import { useAutopilot } from "@/components/sales/use-autopilot";
@@ -43,6 +43,8 @@ export function ReviewScreen() {
   const [editNonce, setEditNonce] = useState(0);
   const [unfolded, setUnfolded] = useState<ReadonlySet<SectionKey>>(new Set());
   const [picked, setPicked] = useState<{ section: BatchSection; ids: ReadonlySet<string> } | null>(null);
+  // "Queue all" on the Send section: ticks every email there and opens the bar on its question (a new key remounts an open bar).
+  const [batchStart, setBatchStart] = useState<{ key: number; action: "send" } | null>(null);
   const [notice, setNotice] = useState<ListNotice | null>(null);
   const [routeMissing, setRouteMissing] = useState(false);
   const [takingBack, setTakingBack] = useState("");
@@ -137,12 +139,18 @@ export function ReviewScreen() {
     const all = picked?.section === section && ok.every((id) => picked.ids.has(id));
     setPicked(all ? null : { section, ids: new Set(ok.slice(0, BATCH_MAX)) });
   }
-  const clearPicked = useCallback(() => setPicked(null), []);
+  const clearPicked = useCallback(() => { setPicked(null); setBatchStart(null); }, []);
+  function queueAll(rows: LeadRow[]) {
+    const ids = rows.filter((row) => pickOf(row)?.ok).map((row) => row.best.id).slice(0, BATCH_MAX);
+    if (!ids.length) return;
+    setPicked({ section: "send", ids: new Set(ids) });
+    setBatchStart((current) => ({ key: (current?.key ?? 0) + 1, action: "send" }));
+  }
   function batchDone(result: DraftBatchResult, action: "approve" | "approve_and_send" | "send", list: ReviewDraft[]) {
     batchToast(result, action);
     const left = batchLeftovers(result, list, action);
     setNotice(left ? { tone: "info", text: left } : null);
-    setPicked(null);
+    setPicked(null); setBatchStart(null);
     refresh();
   }
   function batchMissing() {
@@ -320,8 +328,15 @@ export function ReviewScreen() {
           const slot = section !== "fix" && group.rows.some((item) => pickOf(item) !== null);
           const okRows = group.rows.filter((item) => pickOf(item)?.ok);
           const allPicked = okRows.length > 0 && picked?.section === section && okRows.every((item) => picked.ids.has(item.best.id));
+          // The Send section says how many wait and how many are already queued, and queues all of them in one go.
+          const queuedRows = groups.find((item) => item.key === "queued")?.rows ?? [];
+          const queueBar = section === "send" && canQueue && (okRows.length > 0 || queuedRows.length > 0) ? <div className="flex flex-wrap items-center gap-2 border-b border-neutral-50 px-4 py-2.5">
+            <p className="tnum min-w-0 flex-1 text-xs leading-5 text-neutral-600"><b className="font-semibold text-neutral-800">{number(okRows.length)}</b> not queued · <button type="button" onClick={() => { if (!isOpenSection("queued")) fold("queued"); }} className="font-semibold text-primary-700 underline-offset-2 hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary-600">{number(queuedRows.length)} queued</button></p>
+            {okRows.length > 0 && <button type="button" onClick={() => queueAll(group.rows)} className={clsx(primaryClass, "!min-h-9 shrink-0 !px-3 text-[13px]")}><Clock3 size={14} aria-hidden="true" />Queue all {number(Math.min(okRows.length, BATCH_MAX))}</button>}
+          </div> : null;
           return <div key={group.key}>
             <SectionHead title={group.title} count={group.rows.length} select={section !== "fix" && okRows.length > 1 ? { all: allPicked, label: `${allPicked ? "Select none" : "Select all"} in ${group.title}`, onToggle: () => toggleAll(section, group.rows) } : undefined} />
+            {queueBar}
             {group.rows.length === 0 ? <p className="border-b border-neutral-50 px-4 py-3 text-xs leading-5 text-neutral-400">{SECTION_EMPTY[group.key as "approve" | "send" | "fix"]}</p> : <>
               {slot && lockedLine(group.rows)}
               <ul>{group.rows.map((item) => row(item, slot))}</ul>
@@ -329,7 +344,7 @@ export function ReviewScreen() {
           </div>;
         })}
         {pickedRows.length > 0 && picked && <>
-          <ReviewBatchBar section={picked.section} drafts={pickedRows.map((item) => item.best)} canQueue={canQueue} onClear={clearPicked} onDone={batchDone} onRouteMissing={batchMissing} />
+          <ReviewBatchBar key={batchStart?.key ?? 0} section={picked.section} drafts={pickedRows.map((item) => item.best)} canQueue={canQueue} startWith={batchStart && picked.section === "send" ? batchStart.action : null} timeZone={pickedRows[0] ? settingsFor(pickedRows[0].best)?.timezone : undefined} onClear={clearPicked} onDone={batchDone} onRouteMissing={batchMissing} />
           <div aria-hidden="true" className="h-40 sm:h-28 lg:hidden" />
         </>}
       </Panel>

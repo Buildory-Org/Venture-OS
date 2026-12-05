@@ -5,7 +5,7 @@ import { internalHeaders } from "../src/internal-auth.js";
 import { actorFor } from "../src/middleware.js";
 import { clearPause, useGuardDnsForTests } from "../src/sales/channels/mailbox-guard.js";
 import { useProviderForTests, type SendOutcome, type SendRequest } from "../src/sales/channels/provider.js";
-import { AUTO_OFF, HELD, MAX_ATTEMPTS, NO_MAILBOX, REPLY_NOT_QUEUED, RETRY_MS, SAMPLE_YES_OFF, createSendQueue, dropAutoQueued, enqueueDraft, sendQueueEnabled, unqueueDraft } from "../src/sales/channels/send-queue.js";
+import { AUTO_OFF, HELD, MAX_ATTEMPTS, NO_MAILBOX, REPLY_NOT_QUEUED, RETRY_MS, SAMPLE_YES_OFF, createSendQueue, dropAutoQueued, enqueueDraft, sendAtInstant, sendQueueEnabled, unqueueDraft } from "../src/sales/channels/send-queue.js";
 import type { SalesCtx } from "../src/sales/ctx.js";
 import { DEFAULT_CALENDAR, inWorkingWindow, workCalendar } from "../src/sales/workdays.js";
 import { withSalesApp } from "./mcp-sales-harness.js";
@@ -458,6 +458,116 @@ test("POST /drafts/batch: a person only; each draft on its own; approve follows 
       assert.deepEqual([(await stored(e.id)).status, (await stored(e.id)).sendQueue], ["sent", undefined]);
       assert.equal((await call("GET", "/sales/overview?ventureId=venture-a", "lead")).data.counts.queuedToSend, 0);
     }, "queue_batch");
+  } finally { email.restore(); }
+});
+
+test("send later: a local date and time in the venture's zone; a time that passed, a date that doesn't exist or one over 30 days ahead is refused", () => {
+  const at = sendAtInstant("2026-11-24T15:00", DEFAULT_CALENDAR, T0);
+  assert.deepEqual(at, { at: ist("2026-11-24T15:00:00") });
+  const london = workCalendar({ workingDays: [1, 2, 3, 4, 5], blackoutDates: [], timezone: "Europe/London" });
+  assert.deepEqual(sendAtInstant("2026-11-24T15:00", london, T0), { at: new Date("2026-11-24T15:00:00Z") });
+  assert.match((sendAtInstant("2026-11-23T09:00", DEFAULT_CALENDAR, T0) as { reason: string }).reason, /That time has passed/);
+  // Within the minute's grace it goes as soon as it can.
+  assert.deepEqual(sendAtInstant("2026-11-23T10:30", DEFAULT_CALENDAR, new Date(T0.getTime() + 30_000)), { at: new Date(T0.getTime() + 30_000) });
+  assert.match((sendAtInstant("2026-02-30T10:00", DEFAULT_CALENDAR, new Date("2026-02-01T05:00:00Z")) as { reason: string }).reason, /doesn't exist/);
+  assert.match((sendAtInstant("2026-12-24T10:00", DEFAULT_CALENDAR, T0) as { reason: string }).reason, /up to 30 days ahead/);
+  assert.match((sendAtInstant("2026-11-24 15:00", DEFAULT_CALENDAR, T0) as { reason: string }).reason, /Pick a date and a time/);
+});
+
+test("send later: scheduled entries keep their time (inside working hours, spaced), never hold up a plain queue, and are a person's choice only", { skip }, async () => {
+  const email = standIn();
+  try {
+    await withSalesApp(async ({ api, db, database, config }) => {
+      const { expect } = caller(api);
+      const member: SalesCtx = { database, db, actor: (await actorFor(db, { id: "user-member", email: "member@example.invalid", name: "Person member" }))!, via: "app", channel: "api", workspaceId: "workspace-a", settings: new Map() };
+      const stored = async (id: string) => (await db.collection("sales_drafts").findOne({ _id: id }))!;
+      const storedLead = async (id: string) => (await db.collection("opportunities").findOne({ _id: id }))!;
+      await expect(201, "POST", "/sales/channels", "member", mailbox("member@acme.example"));
+      const fresh = async () => { const lead = await newLead(expect); const draft = await readyDraft(expect, lead.id); return { draft: await stored(draft.id), lead: await storedLead(lead.id) }; };
+      const queue = async (sendAt?: string, extra: { auto?: boolean } = {}) => {
+        const { draft, lead } = await fresh();
+        return { id: String(draft._id), result: await enqueueDraft(member, config, draft, lead, { now: T0, gapMs: () => 4 * MIN, ...(sendAt ? { sendAt } : {}), ...extra }) };
+      };
+      const when = (result: Awaited<ReturnType<typeof enqueueDraft>>) => { assert.equal(result.queued, true, JSON.stringify(result)); return (result as { notBefore: Date }).notBefore.toISOString(); };
+
+      const first = await queue();
+      assert.equal(when(first.result), T0.toISOString());
+      // Tomorrow 15:00 India time: exactly then, with the pick kept on the entry and in the audit.
+      const later = await queue("2026-11-24T15:00");
+      assert.equal(when(later.result), ist("2026-11-24T15:00:00").toISOString());
+      assert.equal((await stored(later.id)).sendQueue.sendAt.toISOString(), ist("2026-11-24T15:00:00").toISOString());
+      assert.equal((await db.collection("audit_events").findOne({ action: "sales.draft.queue", objectId: later.id }))!.metadata.sendAt, ist("2026-11-24T15:00:00").toISOString());
+      // A plain "queue to send" after it still goes today, 4 minutes after the first: never behind tomorrow's.
+      const plain = await queue();
+      assert.equal(when(plain.result), new Date(T0.getTime() + 4 * MIN).toISOString());
+      // A second pick at 15:02 keeps the gap from the one at 15:00.
+      const close = await queue("2026-11-24T15:02");
+      assert.equal(when(close.result), ist("2026-11-24T15:04:00").toISOString());
+      // After 19:00 waits for the next working morning (10:00); one at 10:00 then goes 4 minutes later.
+      const evening = await queue("2026-11-23T21:00");
+      assert.equal(when(evening.result), ist("2026-11-24T10:00:00").toISOString());
+      const morning = await queue("2026-11-24T10:00");
+      assert.equal(when(morning.result), ist("2026-11-24T10:04:00").toISOString());
+      // A plain queue fits between scheduled ones today: 10:38, clear of the two entries before it.
+      const third = await queue();
+      assert.equal(when(third.result), new Date(T0.getTime() + 8 * MIN).toISOString());
+
+      // Refused: a time that passed; the autopilot never schedules.
+      const passed = await queue("2026-11-23T09:00");
+      assert.deepEqual([passed.result.queued, (passed.result as { reason: string }).reason], [false, "That time has passed: pick a later one"]);
+      const auto = await queue("2026-11-24T12:00", { auto: true });
+      assert.deepEqual([auto.result.queued, (auto.result as { reason: string }).reason], [false, "Only a person can schedule an email for later"]);
+      assert.equal((await stored(passed.id)).sendQueue, undefined);
+
+      // A mailbox pause lifted early brings waiting emails forward, but never one earlier than its pick.
+      const account = (await db.collection("sales_channel_accounts").findOne({ ownerUserId: "user-member" }))!;
+      await db.collection("sales_channel_accounts").updateOne({ _id: account._id }, { $set: { "guard.pauseKind": "password", "guard.pausedUntil": new Date(T0.getTime() + 48 * 60 * MIN) } });
+      await db.collection("sales_drafts").updateOne({ _id: plain.id }, { $set: { "sendQueue.notBefore": new Date(T0.getTime() + 47 * 60 * MIN) } });
+      assert.equal(await clearPause(db, (await db.collection("sales_channel_accounts").findOne({ _id: account._id }))!, "password", T0), true);
+      assert.equal((await stored(plain.id)).sendQueue.notBefore.toISOString(), T0.toISOString());
+      assert.equal((await stored(later.id)).sendQueue.notBefore.toISOString(), ist("2026-11-24T15:00:00").toISOString());
+
+      // The worker leaves a scheduled entry alone until its time.
+      const worker = createSendQueue({ database, env: config, now: () => new Date(T0.getTime() + 60 * MIN), gapMs: () => 4 * MIN, log: () => undefined });
+      assert.equal(await worker.runOnce(), 1, "one of today's goes");
+      assert.equal((await stored(later.id)).status, "ready");
+      assert.ok((await stored(later.id)).sendQueue, "still queued for tomorrow");
+    }, "queue_send_later");
+  } finally { email.restore(); }
+});
+
+test("POST /drafts/batch with sendAt: only a send can be scheduled; a bad time is refused before anything is approved; a good one is kept", { skip }, async () => {
+  const email = standIn();
+  try {
+    await withSalesApp(async ({ api, db }) => {
+      const { expect } = caller(api);
+      const stored = async (id: string) => (await db.collection("sales_drafts").findOne({ _id: id }))!;
+      const batch = async (handle: string, body: unknown) => draftBatchResultSchema.parse(successEnvelope(draftBatchResultSchema).parse((await expect(200, "POST", "/sales/drafts/batch", handle, body)).body).data);
+      await expect(201, "POST", "/sales/channels", "member", mailbox("member@acme.example"));
+      const a = await readyDraft(expect, (await newLead(expect)).id);
+      const b = await readyDraft(expect, (await newLead(expect)).id);
+      // Local India date and time `days` from now.
+      const local = (days: number, time: string) => `${new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Kolkata", year: "numeric", month: "2-digit", day: "2-digit" }).format(new Date(Date.now() + days * 24 * 60 * MIN))}T${time}`;
+      await expect(400, "POST", "/sales/drafts/batch", "member", { action: "approve", drafts: [{ id: a.id }], sendAt: local(2, "11:00") });
+      await expect(400, "POST", "/sales/drafts/batch", "member", { action: "send", drafts: [{ id: a.id }], sendAt: "tomorrow" });
+      const tooFar = await batch("member", { action: "send", drafts: [{ id: a.id }], sendAt: local(40, "11:00") });
+      assert.deepEqual([tooFar.queued, tooFar.results[0]!.reason], [0, "It can be scheduled up to 30 days ahead: pick an earlier day"]);
+      // Every message needs a person: a bad time skips the draft before it is approved.
+      await expect(200, "PUT", "/sales/settings?ventureId=venture-a", "lead", { approvalMode: "person_approves_every_message" });
+      const past = await batch("member", { action: "approve_and_send", drafts: [{ id: b.id }], sendAt: local(-2, "11:00") });
+      assert.deepEqual([past.approved, past.skipped, past.results[0]!.reason], [0, 1, "That time has passed: pick a later one"]);
+      assert.equal((await stored(b.id)).personApproval, undefined);
+      const good = await batch("member", { action: "approve_and_send", drafts: [{ id: b.id }], sendAt: local(3, "11:00") });
+      assert.deepEqual(good.results.map((row) => row.outcome), ["approved_and_queued"]);
+      const entry = (await stored(b.id)).sendQueue;
+      assert.ok(entry.sendAt instanceof Date);
+      assert.ok(entry.notBefore.getTime() >= entry.sendAt.getTime(), "no earlier than the time picked");
+      assert.equal(good.results[0]!.notBefore, entry.notBefore.toISOString());
+      // Listed with its pick, and taken back like any other.
+      const ready = (await expect(200, "GET", "/sales/drafts?status=ready&ventureId=venture-a", "member")).data as any[];
+      assert.equal(draftSchema.parse(ready.find((item) => item.id === b.id)).sendQueue?.sendAt, entry.sendAt.toISOString());
+      assert.equal((await batch("member", { action: "unqueue", drafts: [{ id: b.id }] })).unqueued, 1);
+    }, "queue_batch_later");
   } finally { email.restore(); }
 });
 

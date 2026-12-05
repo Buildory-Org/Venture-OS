@@ -8,10 +8,11 @@ import { forbidClaude, forbidden, isHeadOf, notFound, requireHead, requireWriter
 import { canUseAccount, loadAccount, type ChannelEnv } from "../sales/channels/accounts.js";
 import { flipStaleSend, lockedMessage, sendDraftThrough, sendTargetsFor, settleDelivery, shownSendState } from "../sales/channels/dispatch.js";
 import { addressBlocker } from "../sales/channels/mailbox-guard.js";
-import { enqueueDraft, unqueueDraft } from "../sales/channels/send-queue.js";
+import { enqueueDraft, sendAtInstant, unqueueDraft } from "../sales/channels/send-queue.js";
 import { auditSales, salesCtx, settingsFor, type SalesCtx } from "../sales/ctx.js";
 import { DRAFT_CHANGED_MESSAGE, OWN_REPLY_KINDS, approvalNeed, changedSince, channelOf, draftChanged, expectedVersion, isOpenDraft, isOwnReply, needsPersonApproval, reviewOutcome, sendBlocker, startsAsOwnReply } from "../sales/drafts.js";
 import { notifyApprovalNeeded } from "../sales/notify.js";
+import { calendarOf } from "../sales/settings.js";
 import { startOfLocalDay } from "../sales/workdays.js";
 import { REPLACED_BY_OWN_REPLY, applyActivity, claimSendSlot, closeOtherVersions, defined, isCappedChannel, loadLead, markHandled, openSiblings, payloadHash, requireLeadEditor, siblingRefusal, versionBlocker } from "../sales/leads.js";
 import { leadJson, present } from "../sales/present.js";
@@ -379,6 +380,12 @@ export function salesDraftSendRoutes(database: Database, env: ChannelEnv): Route
       return await unqueueDraft(ctx, draft) ? { id, outcome: "unqueued" } : skip("This draft is not queued to send");
     }
     if (input.action === "approve") { await approveDraft(ctx, draft, lead, expected); return { id, outcome: "approved" }; }
+    // A "send later" time that can't be used is refused before anything is approved.
+    // Checked 30 seconds ahead, so a pick that only just passes here can't fail the queue's own check once the draft is approved.
+    if (input.sendAt) {
+      const picked = sendAtInstant(input.sendAt, calendarOf(await settingsFor(ctx, String(lead.ventureId))), new Date(Date.now() + 30_000));
+      if ("reason" in picked) return skip(picked.reason);
+    }
     let current = draft;
     let approved = false;
     if (input.action === "approve_and_send" && draft.status === "ready" && !draft.sendLock) {
@@ -395,7 +402,7 @@ export function salesDraftSendRoutes(database: Database, env: ChannelEnv): Route
         }
       }
     }
-    const result = await enqueueDraft(ctx, env, current, lead, input.accountId ? { accountId: input.accountId } : {});
+    const result = await enqueueDraft(ctx, env, current, lead, { ...(input.accountId ? { accountId: input.accountId } : {}), ...(input.sendAt ? { sendAt: input.sendAt } : {}) });
     if (result.queued) return { id, outcome: approved ? "approved_and_queued" : "queued", notBefore: result.notBefore.toISOString() };
     return approved ? { id, outcome: "approved", reason: result.reason } : skip(result.reason);
   }

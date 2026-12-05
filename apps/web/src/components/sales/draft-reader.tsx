@@ -2,7 +2,7 @@
 import { useCallback, useEffect, useId, useRef, useState } from "react";
 import clsx from "clsx";
 import { addressMissing, autopilotStopped, directMessageFooter, leadMarket, placeholderIn, type Activity, type ChannelAccount, type Draft, type Play } from "@venture-studio/contracts";
-import { ArrowLeft, ArrowUpRight, Check, ChevronDown, CircleAlert, CircleCheck, Clock3, Copy, Edit, Info, Mail, RotateCcw, Send, ShieldCheck, Sparkles, X, type Icon } from "@/components/ui/icons";
+import { ArrowLeft, ArrowUpRight, CalendarDays, Check, ChevronDown, CircleAlert, CircleCheck, Clock3, Copy, Edit, Info, Mail, RotateCcw, Send, ShieldCheck, Sparkles, X, type Icon } from "@/components/ui/icons";
 import { SlidingTabs, tabDomId } from "@/components/ui/sliding-tabs";
 import { toast } from "@/components/ui/toast";
 import { describeError } from "@/lib/errors";
@@ -14,6 +14,7 @@ import { Instagram, Linkedin, Phone, Trash, UserX, Whatsapp } from "./draft-icon
 import { approvalOf, canApprove, canEditLead, canWriteIn, CHANNEL_ICON, copyText, CHANNEL_LABEL, kickerClass, OPT_IN_LABEL, PURPOSE_LABEL, routeOf, shortSession, stamp, telHref, useSalesLoad, wordCount, type ApprovalReason } from "./draft-shared";
 import { accountLabel, accountLine, usableAccounts, useChannelAccounts } from "./channel-model";
 import { DeliveryReconcile, replyWindow, SendBox, SentFromPicker } from "./channel-send";
+import { defaultSendLater, sendAtOf, SendLaterFields, type SendLater } from "./send-later";
 import { DeliveryTicks } from "./channel-delivery";
 import { ActionMenu, type MenuAction } from "./action-menu";
 import { AskClaude } from "./ask-claude";
@@ -149,7 +150,8 @@ export function DraftReader({ draft, play, settings, editNonce, onChanged, inlin
   const [editing, setEditing] = useState(false);
   const [subject, setSubject] = useState(draft.subject ?? "");
   const [body, setBody] = useState(draft.body);
-  const [confirm, setConfirm] = useState<"sent" | "veto" | "discard" | "queue" | null>(null);
+  const [confirm, setConfirm] = useState<"sent" | "veto" | "discard" | "queue" | "enqueue" | "later" | null>(null);
+  const [later, setLater] = useState<SendLater>(() => defaultSendLater(settings?.timezone));
   const [reason, setReason] = useState("");
   const [busy, setBusy] = useState("");
   const [error, setError] = useState("");
@@ -226,6 +228,11 @@ export function DraftReader({ draft, play, settings, editNonce, onChanged, inlin
   // "Approve and send": an email this person may approve and send, on a server that sends from the queue.
   const approveAndSend = plan.kind === "approve" && mayApprove && editor && isEmail && autopilot.canQueue && !answered;
   const myMailbox = isEmail ? usableAccounts(channelAccounts, draft.ventureId, "email", session?.user.id)[0] : undefined;
+  // "Queue to send" (the main way for an approved first email or follow-up, on a server that sends from the queue): it goes from the
+  // person's mailboxes, spaced, inside working hours and today's limit, like Approve and send. "Send now" stays, as the second choice.
+  const queueable = plan.kind === "through" && isEmail && editor && autopilot.canQueue && !answered && !heldBy && !queue && !doNotContact
+    && (draft.purpose === "first_touch" || draft.purpose === "follow_up") && !placeholderIn(draft.subject, draft.body);
+  const fromMine = sendAccounts.length > 1 ? "your mailboxes, in turn" : myMailbox ? accountLine(myMailbox) : "your mailbox";
 
   const startEdit = useCallback(() => { setSubject(draft.subject ?? ""); setBody(draft.body); setConfirm(null); setError(""); setStale(false); setEditing(true); }, [draft.subject, draft.body]);
   const seenNonce = useRef(editNonce);
@@ -246,7 +253,7 @@ export function DraftReader({ draft, play, settings, editNonce, onChanged, inlin
     confirmBox.current?.scrollIntoView({ block: "nearest", behavior: "smooth" });
     confirmBox.current?.querySelector<HTMLElement>("[data-autofocus]")?.focus({ preventScroll: true });
   }, [confirm]);
-  function openConfirm(kind: "sent" | "veto" | "discard" | "queue") {
+  function openConfirm(kind: "sent" | "veto" | "discard" | "queue" | "enqueue" | "later") {
     const from = document.activeElement;
     if (!confirm) returnFocus.current = from instanceof HTMLElement && from !== document.body ? from : null;
     setConfirm(kind); setError("");
@@ -313,6 +320,22 @@ export function DraftReader({ draft, play, settings, editNonce, onChanged, inlin
       refresh();
     } catch (cause) {
       setError(isRouteMissing(cause) ? "This server can't send from the queue yet. Approve it, then send it." : describeError(cause, "That did not work. Nothing changed. Try again."));
+    } finally { setBusy(""); }
+  }
+  // Queue it (now, or no earlier than a picked time): the same queue and checks as Approve and send, for a draft that needs no approval.
+  async function queueSend(sendAt?: string) {
+    setBusy("enqueue"); setError(""); setStale(false);
+    try {
+      const result = await batchDrafts({ action: "send", drafts: [{ id: draft.id, expectedUpdatedAt: draft.updatedAt }], ...(sendAt ? { sendAt } : {}) });
+      const answer = result.results.find((item) => item.id === draft.id);
+      if (!answer?.notBefore) { setError(answer?.reason ? `It wasn't queued: ${answer.reason}` : "It wasn't queued. Read it again and try once more."); refresh(); return; }
+      closeConfirm();
+      toast({ title: sendAt ? "Scheduled" : "Queued to send", body: `${lead.companyName}. It goes ${goesAt(answer.notBefore)} from ${fromMine}.` });
+      const now = new Date().toISOString();
+      onChanged({ kind: "edited", draft: { ...draft, sendQueue: { at: now, by: session?.user.id ?? draft.authorId, version: draft.updatedAt, notBefore: answer.notBefore, ...(sendAt ? { sendAt: answer.notBefore } : {}), attempts: 0 } } });
+      refresh();
+    } catch (cause) {
+      setError(isRouteMissing(cause) ? "This server can't send from the queue yet. Use Send now." : describeError(cause, "That did not work. Nothing changed. Try again."));
     } finally { setBusy(""); }
   }
   async function takeBack() {
@@ -385,7 +408,11 @@ export function DraftReader({ draft, play, settings, editNonce, onChanged, inlin
     main = row(<button type="button" disabled aria-describedby={noteId} className={mainButton}><HeldIcon size={16} aria-hidden="true" className="shrink-0" /><span className={labelWrap}>{label}</span></button>);
     note = heldLine(heldBy);
   }
-  else if (plan.kind === "through") main = <SendBox draft={draft} accounts={plan.accounts} recipient={toLine} window={replyOpen} names={{ contact: lead.contactName, company: lead.companyName }} lastFailure={delivery?.state === "failed" ? delivery.error || "the last try failed." : undefined} more={more} startOpen={autoSend} onResult={sentThrough} onFailed={refresh} onStale={() => void readAgain()} />;
+  else if (plan.kind === "through" && queueable) main = <div className="space-y-2">
+    {row(<><button type="button" onClick={() => openConfirm("enqueue")} disabled={busy !== ""} className={mainButton}><Clock3 size={16} aria-hidden="true" />Queue to send</button><button type="button" onClick={() => { setLater(defaultSendLater(settings?.timezone)); openConfirm("later"); }} disabled={busy !== ""} className={clsx(secondaryClass, "!min-h-11 min-w-0 max-sm:flex-1")}><CalendarDays size={16} aria-hidden="true" />Send later</button></>)}
+    <SendBox quiet draft={draft} accounts={plan.accounts} recipient={toLine} window={replyOpen} names={{ contact: lead.contactName, company: lead.companyName }} lastFailure={delivery?.state === "failed" ? delivery.error || "the last try failed." : undefined} onResult={sentThrough} onFailed={refresh} onStale={() => void readAgain()} />
+  </div>;
+  else if (plan.kind === "through") main = <SendBox quiet={Boolean(queue)} draft={draft} accounts={plan.accounts} recipient={toLine} window={replyOpen} names={{ contact: lead.contactName, company: lead.companyName }} lastFailure={delivery?.state === "failed" ? delivery.error || "the last try failed." : undefined} more={more} startOpen={autoSend} onResult={sentThrough} onFailed={refresh} onStale={() => void readAgain()} />;
   else if (plan.kind === "hand" && messageWaits) main = row(quiet("It can be sent once your postal address is in Sales settings."));
   else if (plan.kind === "hand") {
     const HandIcon = plan.href ? HAND_ICON[plan.app] : Copy;
@@ -457,11 +484,12 @@ export function DraftReader({ draft, play, settings, editNonce, onChanged, inlin
       {stale && <p role="alert" className="vso-fade-enter flex items-start gap-2 rounded-xl bg-warning-surface py-1.5 pl-3 pr-1 text-xs font-semibold leading-5 text-warning-text"><CircleAlert size={14} aria-hidden="true" className="mt-[3px] shrink-0" /><span className="min-w-0 flex-1 py-0.5">{CHANGED_SINCE}</span><button type="button" onClick={() => setStale(false)} aria-label="Dismiss" className="grid h-7 w-7 shrink-0 place-items-center rounded-lg transition-colors duration-150 hover:bg-black/5 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary-600"><X size={14} aria-hidden="true" /></button></p>}
       {queue && <div className="flex min-h-11 flex-wrap items-center gap-x-3 gap-y-1 rounded-xl bg-primary-50 py-1.5 pl-3 pr-1.5">
         <Clock3 size={15} aria-hidden="true" className="shrink-0 text-primary-700" />
-        <p className="min-w-0 flex-1 text-[13px] font-semibold leading-5 text-primary-900 [overflow-wrap:anywhere]">Goes {goesAt(queue.notBefore)} from {queueFrom}{queue.kind === "sample_yes" && <span className="block text-xs font-medium text-primary-800">Goes automatically: they said yes to the practice sample.</span>}{queue.lastError && <span className="block text-xs font-medium text-warning-text">The last try didn&apos;t go: {queue.lastError}. It tries again then.</span>}</p>
+        <p className="min-w-0 flex-1 text-[13px] font-semibold leading-5 text-primary-900 [overflow-wrap:anywhere]"><span className="mr-1.5 rounded-md bg-primary-100 px-1.5 py-0.5 text-[11px] font-bold uppercase tracking-wide text-primary-800">{queue.sendAt ? "Scheduled" : "Queued"}</span>Goes {goesAt(queue.notBefore)} from {queueFrom}{queue.kind === "sample_yes" && <span className="block text-xs font-medium text-primary-800">Goes automatically: they said yes to the practice sample.</span>}{queue.lastError && <span className="block text-xs font-medium text-warning-text">The last try didn&apos;t go: {queue.lastError}. It tries again then.</span>}</p>
         {mayTakeBack && <button type="button" onClick={() => void takeBack()} disabled={busy !== ""} className={clsx(secondaryClass, "!min-h-9 shrink-0 !px-3")}><ActionLabel busy={busy === "unqueue"} busyText="Taking back…" idle={<><RotateCcw size={14} aria-hidden="true" />Take back</>} /></button>}
       </div>}
-      {queue && plan.kind === "through" && <p className="text-xs leading-5 text-neutral-500">Or send it now:</p>}
+      {queue && plan.kind === "through" && <p className="text-xs leading-5 text-neutral-500">Or send it now, outside the queue:</p>}
       {main}
+      {queueable && <p className="text-xs leading-5 text-neutral-500">Queue to send: it goes from {fromMine}, a few minutes apart from your other emails, inside working hours and today&apos;s limit. Send now skips the queue.</p>}
       {(recorded || note) &&<p id={noteId} className={clsx("text-xs leading-5", heldBy && sendable ? "font-semibold text-warning-text" : "text-neutral-500")}>{note ?? recorded}</p>}
     </section>}
     {writer && open && !editing && confirm && <div ref={confirmBox} className="scroll-mt-4" onKeyDown={(event) => { if (event.key === "Escape" && !busy) { event.preventDefault(); event.stopPropagation(); closeConfirm(); } }}>
@@ -476,6 +504,17 @@ export function DraftReader({ draft, play, settings, editNonce, onChanged, inlin
         <p className="mt-1 text-xs leading-5 text-primary-800">It goes from {myMailbox ? accountLine(myMailbox) : "your mailbox"}, a few minutes after the emails already waiting, inside today&apos;s sending limit (over it, on the next working day). You can take it back until it goes.</p>
         <div className="mt-3 flex flex-wrap gap-2"><button type="button" data-autofocus onClick={() => void approveSend()} disabled={busy === "queue"} className={clsx(primaryClass, "max-sm:flex-1")}><ActionLabel busy={busy === "queue"} busyText="Approving…" idle={<><Send size={16} aria-hidden="true" />Approve and send</>} /></button><button type="button" onClick={closeConfirm} disabled={busy === "queue"} className={clsx(secondaryClass, "max-sm:flex-1")}>Not yet</button></div>
       </div>}
+      {confirm === "enqueue" && <div role="alertdialog" aria-labelledby={questionId} className="vso-fade-enter rounded-2xl border border-primary-200 bg-primary-50 p-4">
+        <p id={questionId} className="text-sm font-bold text-primary-900 [overflow-wrap:anywhere]">Queue this email to {toLine || lead.companyName}?</p>
+        <p className="mt-1 text-xs leading-5 text-primary-800">It goes from {fromMine}, a few minutes after the emails already waiting, inside working hours and today&apos;s sending limit (over it, on the next working day). You can take it back until it goes.</p>
+        <div className="mt-3 flex flex-wrap gap-2"><button type="button" data-autofocus onClick={() => void queueSend()} disabled={busy === "enqueue"} className={clsx(primaryClass, "max-sm:flex-1")}><ActionLabel busy={busy === "enqueue"} busyText="Queueing…" idle={<><Clock3 size={16} aria-hidden="true" />Queue to send</>} /></button><button type="button" onClick={closeConfirm} disabled={busy === "enqueue"} className={clsx(secondaryClass, "max-sm:flex-1")}>Not yet</button></div>
+      </div>}
+      {confirm === "later" && <form aria-labelledby={questionId} onSubmit={(event) => { event.preventDefault(); const at = sendAtOf(later); if (at) void queueSend(at); else setError("Pick a day and a time."); }} className="vso-fade-enter rounded-2xl border border-primary-200 bg-primary-50 p-4">
+        <p id={questionId} className="text-sm font-bold text-primary-900 [overflow-wrap:anywhere]">When should the email to {toLine || lead.companyName} go?</p>
+        <p className="mb-3 mt-1 text-xs leading-5 text-primary-800">It waits in the queue and goes from {fromMine}. You can take it back until it goes.</p>
+        <SendLaterFields value={later} onChange={setLater} timeZone={settings?.timezone} />
+        <div className="mt-3 flex flex-wrap gap-2"><button type="submit" data-autofocus disabled={busy === "enqueue"} className={clsx(primaryClass, "max-sm:flex-1")}><ActionLabel busy={busy === "enqueue"} busyText="Scheduling…" idle={<><CalendarDays size={16} aria-hidden="true" />Schedule it</>} /></button><button type="button" onClick={closeConfirm} disabled={busy === "enqueue"} className={clsx(secondaryClass, "max-sm:flex-1")}>Not yet</button></div>
+      </form>}
       {confirm === "veto" && <form aria-label="Veto this draft" onSubmit={(event) => { event.preventDefault(); veto(); }} className="vso-fade-enter rounded-2xl border border-danger-surface bg-danger-surface p-4">
         <Field label="Why veto it?"><textarea value={reason} onChange={(event) => setReason(event.target.value)} maxLength={1000} rows={2} data-autofocus placeholder="For example: wrong person to write to, or the claim is not true." className={clsx(inputClass, "py-3")} /></Field>
         <div className="mt-3 flex flex-wrap gap-2"><button type="submit" disabled={busy === "veto"} className="inline-flex min-h-10 items-center justify-center gap-2 rounded-xl bg-danger px-4 text-sm font-semibold text-white transition-[opacity,transform] duration-150 hover:opacity-90 active:scale-[0.97] disabled:opacity-50 max-sm:flex-1"><ActionLabel busy={busy === "veto"} busyText="Vetoing…" idle="Veto this draft" /></button><button type="button" onClick={closeConfirm} className={clsx(secondaryClass, "max-sm:flex-1")}>Cancel</button></div>

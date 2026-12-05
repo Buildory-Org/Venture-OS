@@ -20,7 +20,7 @@
 //   above holds for it, except the working window and the spacing of cold email (it is an answer, not cold email).
 import { randomUUID } from "node:crypto";
 import { hostname } from "node:os";
-import { SAMPLE_YES } from "@venture-studio/contracts";
+import { SAMPLE_YES, SEND_AT_MAX_DAYS, SEND_AT_PATTERN } from "@venture-studio/contracts";
 import { audit } from "../../audit.js";
 import type { AppDb, AppDocument, Database } from "../../db.js";
 import { atomic } from "../../db.js";
@@ -31,7 +31,7 @@ import { auditSales, settingsFor, type SalesCtx } from "../ctx.js";
 import { CHANNEL_WORDS, sendBlocker } from "../drafts.js";
 import { loadLead, requireLeadEditor, versionBlocker } from "../leads.js";
 import { calendarOf, loadSettings } from "../settings.js";
-import { WORK_START_HOUR, inWorkingWindow, localDay, localMoment, nextWorkingDate, shiftDate } from "../workdays.js";
+import { WORK_START_HOUR, inWorkingWindow, localDay, localMoment, nextWorkingDate, shiftDate, type WorkCalendar } from "../workdays.js";
 import { missingSecrets, pickSendAccount, usableAccounts, type ChannelEnv } from "./accounts.js";
 import { pickMailbox } from "./pool.js";
 import { STALE_SEND_MS, SendCapReached, SendFailed, flipStaleSend, footerBlocker, recipientFor, sendDraftThrough } from "./dispatch.js";
@@ -89,7 +89,7 @@ const QUEUED_PURPOSES = ["first_touch", "follow_up"] as const;
 const SENDER_LOCKS = "sales_send_queue_senders";
 
 /** `waits`: how often a send of it was put off because its mailbox was paused by the mail server's answer (not a failed try: `attempts` stays). */
-type QueueEntry = { at: Date; by: string; auto?: boolean; kind?: typeof SAMPLE_YES; accountId?: string; version: Date; notBefore: Date; attempts: number; waits?: number; lastError?: string };
+type QueueEntry = { at: Date; by: string; auto?: boolean; kind?: typeof SAMPLE_YES; accountId?: string; version: Date; notBefore: Date; sendAt?: Date; attempts: number; waits?: number; lastError?: string };
 const entryOf = (draft: AppDocument): QueueEntry | undefined => (draft.sendQueue && typeof draft.sendQueue === "object" ? draft.sendQueue as QueueEntry : undefined);
 const time = (value: unknown) => (value instanceof Date ? value.getTime() : Date.parse(String(value)));
 const hasEmail = (lead: AppDocument) => Array.isArray(lead.contactRoutes) && lead.contactRoutes.some((route: { kind?: unknown; value?: unknown }) => route?.kind === "email" && typeof route.value === "string" && route.value.trim().length > 0);
@@ -101,13 +101,42 @@ const emailOf = (lead: AppDocument): string | undefined => {
 };
 
 /**
- * When the sender's next message in this venture may go: the later of now and their last queued message plus the gap, moved into the next
- * working window when it falls outside one.
+ * When the sender's next email can go: at least `gapMs` from every email of theirs already queued in the venture, inside the working window.
+ * A plain "queue to send" goes after the last of their emails queued to go as soon as possible (so a batch keeps its order), never
+ * behind one scheduled for later ("send later"): it fits around those. A scheduled one goes at `sendAt`, or at the first free slot after it.
  */
-async function nextSlot(ctx: SalesCtx, ventureId: string, now: Date, gapMs: number): Promise<Date> {
-  const last = await ctx.db.collection("sales_drafts").find({ workspaceId: ctx.workspaceId, ventureId, "sendQueue.by": ctx.actor.id, "sendQueue.notBefore": { $exists: true } }, { projection: { sendQueue: 1 } }).sort({ "sendQueue.notBefore": -1 }).limit(1).next();
-  const after = last ? time(entryOf(last)!.notBefore) + gapMs : now.getTime();
-  return inWorkingWindow(new Date(Math.max(now.getTime(), after)), calendarOf(await settingsFor(ctx, ventureId)));
+async function nextSlot(ctx: SalesCtx, ventureId: string, now: Date, gapMs: number, sendAt?: Date): Promise<Date> {
+  const cal = calendarOf(await settingsFor(ctx, ventureId));
+  const mine = { workspaceId: ctx.workspaceId, ventureId, "sendQueue.by": ctx.actor.id };
+  let base = Math.max(now.getTime(), sendAt?.getTime() ?? 0);
+  if (!sendAt) {
+    const last = await ctx.db.collection("sales_drafts").find({ ...mine, "sendQueue.notBefore": { $exists: true }, "sendQueue.sendAt": { $exists: false } }, { projection: { sendQueue: 1 } }).sort({ "sendQueue.notBefore": -1 }).limit(1).next();
+    if (last) base = Math.max(base, time(entryOf(last)!.notBefore) + gapMs);
+  }
+  let slot = inWorkingWindow(new Date(base), cal).getTime();
+  // The sender's entries from just before the slot on, ascending, so the slot only moves later: one well after it ends the search.
+  const near = await ctx.db.collection("sales_drafts").find({ ...mine, "sendQueue.notBefore": { $gt: new Date(slot - gapMs) } }, { projection: { sendQueue: 1 } }).sort({ "sendQueue.notBefore": 1 }).limit(1000).toArray();
+  for (const at of near.map((row) => time(entryOf(row)!.notBefore))) {
+    if (at <= slot - gapMs) continue;
+    if (at >= slot + gapMs) break;
+    slot = inWorkingWindow(new Date(at + gapMs), cal).getTime();
+  }
+  return new Date(slot);
+}
+
+/**
+ * The instant a "send later" pick ("YYYY-MM-DDTHH:mm", the venture's local time) stands for, or the reason it can't be used: a time that has
+ * passed (a minute's grace: it then goes as soon as it can), or one more than SEND_AT_MAX_DAYS ahead.
+ */
+export function sendAtInstant(local: string, cal: WorkCalendar, now: Date): { at: Date } | { reason: string } {
+  if (!SEND_AT_PATTERN.test(local)) return { reason: "Pick a date and a time to send it" };
+  const [day, clock] = local.split("T") as [string, string];
+  const [hour, minute] = clock.split(":").map(Number) as [number, number];
+  const at = localMoment(day, hour, minute, cal);
+  if (Number.isNaN(at.getTime()) || localDay(at, cal) !== day) return { reason: "That date doesn't exist: pick another one" };
+  if (at.getTime() < now.getTime() - 60_000) return { reason: "That time has passed: pick a later one" };
+  if (at.getTime() > now.getTime() + SEND_AT_MAX_DAYS * 24 * 60 * 60_000) return { reason: `It can be scheduled up to ${SEND_AT_MAX_DAYS} days ahead: pick an earlier day` };
+  return { at: at.getTime() < now.getTime() ? now : at };
 }
 
 /**
@@ -117,10 +146,12 @@ async function nextSlot(ctx: SalesCtx, ventureId: string, now: Date, gapMs: numb
  * venture's switch is on and every check of sampleYesBlocker passes; by email or on Instagram (from the account their message came in on),
  * `delayMs` (2 to 6 minutes; tests fix it) after now, outside the working window too.
  */
-export async function enqueueDraft(ctx: SalesCtx, env: ChannelEnv, draft: AppDocument, lead: AppDocument, options: { auto?: boolean; accountId?: string; now?: Date; gapMs?: () => number; delayMs?: () => number } = {}): Promise<EnqueueResult> {
+export async function enqueueDraft(ctx: SalesCtx, env: ChannelEnv, draft: AppDocument, lead: AppDocument, options: { auto?: boolean; accountId?: string; sendAt?: string; now?: Date; gapMs?: () => number; delayMs?: () => number } = {}): Promise<EnqueueResult> {
   const now = options.now ?? new Date();
   const refuse = (reason: string): EnqueueResult => ({ queued: false, reason });
   const sampleYes = draft.purpose === "reply" && draft.autoSend?.kind === SAMPLE_YES;
+  // "Send later" is a person's choice for a first message or follow-up; the autopilot never schedules.
+  if (options.sendAt && (options.auto || sampleYes)) return refuse("Only a person can schedule an email for later");
   if (draft.channel !== "email" && !(sampleYes && draft.channel === "instagram")) return refuse(NOT_EMAIL[String(draft.channel)] ?? `${CHANNEL_WORDS[String(draft.channel)] ?? String(draft.channel)} is sent by hand: only emails go out from the send queue`);
   // The answer to a reply is a draft a person sends from the Inbox, never queued; only first messages and the one follow-up are, and the
   // autopilot's answer to a yes to the practice sample.
@@ -136,6 +167,12 @@ export async function enqueueDraft(ctx: SalesCtx, env: ChannelEnv, draft: AppDoc
   const ventureId = String(lead.ventureId);
   const play = typeof draft.playId === "string" ? await ctx.db.collection("sales_plays").findOne({ _id: draft.playId, workspaceId: ctx.workspaceId }) : null;
   const ventureSettings = await settingsFor(ctx, ventureId);
+  let sendAt: Date | undefined;
+  if (options.sendAt) {
+    const picked = sendAtInstant(options.sendAt, calendarOf(ventureSettings), now);
+    if ("reason" in picked) return refuse(picked.reason);
+    sendAt = picked.at;
+  }
   if (sampleYes) {
     const autopilot = ventureSettings.autopilot;
     if (!sampleYesOn(autopilot) || autopilot.runAsUserId !== ctx.actor.id) return refuse(SAMPLE_YES_OFF);
@@ -175,9 +212,9 @@ export async function enqueueDraft(ctx: SalesCtx, env: ChannelEnv, draft: AppDoc
 
   // With several mailboxes the sender's emails are spaced by the gap shared between them (each mailbox still keeps the whole gap). The answer
   // to a yes to the sample goes a few minutes from now, whatever the hour.
-  const notBefore = sampleYes ? new Date(now.getTime() + (options.delayMs ?? sampleYesDelayMs)()) : await nextSlot(ctx, ventureId, now, Math.max(MIN_SENDER_GAP_MS, Math.round((options.gapMs ?? defaultGapMs)() / Math.max(1, poolSize))));
+  const notBefore = sampleYes ? new Date(now.getTime() + (options.delayMs ?? sampleYesDelayMs)()) : await nextSlot(ctx, ventureId, now, Math.max(MIN_SENDER_GAP_MS, Math.round((options.gapMs ?? defaultGapMs)() / Math.max(1, poolSize))), sendAt);
   // `version` is the `updatedAt` this write sets: anything that changes the draft after it moves `updatedAt` again, and the worker won't send.
-  const entry: QueueEntry = { at: now, by: ctx.actor.id, ...(options.auto ? { auto: true } : {}), ...(sampleYes ? { kind: SAMPLE_YES } : {}), ...(accountId ? { accountId: String(account._id) } : {}), version: now, notBefore, attempts: 0 };
+  const entry: QueueEntry = { at: now, by: ctx.actor.id, ...(options.auto ? { auto: true } : {}), ...(sampleYes ? { kind: SAMPLE_YES } : {}), ...(accountId ? { accountId: String(account._id) } : {}), version: now, notBefore, ...(sendAt ? { sendAt } : {}), attempts: 0 };
   return writeEntry(ctx, draft, ventureId, entry, { account: Boolean(options.accountId) });
 }
 
@@ -212,7 +249,7 @@ async function writeEntry(ctx: SalesCtx, draft: AppDocument, ventureId: string, 
       { $set: { sendQueue: entry, updatedAt: entry.at }, $unset: { queueClaim: "", ...(auto ? {} : { queueHold: "" }) } }, { session },
     );
     if (!changed.matchedCount) return false;
-    await auditSales(ctx, "sales.draft.queue", "draft", String(draft._id), ventureId, { auto, account: meta.account, ...(entry.kind ? { kind: entry.kind } : {}) }, session);
+    await auditSales(ctx, "sales.draft.queue", "draft", String(draft._id), ventureId, { auto, account: meta.account, ...(entry.kind ? { kind: entry.kind } : {}), ...(entry.sendAt ? { sendAt: entry.sendAt.toISOString() } : {}) }, session);
     return true;
   });
   return queued ? { queued: true, notBefore: entry.notBefore } : { queued: false, reason: "This draft changed while it was being queued: reload it and try again" };

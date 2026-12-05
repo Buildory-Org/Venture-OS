@@ -72,6 +72,8 @@ export const sampleYesOn = (autopilot: Pick<AutopilotSettings, "enabled" | "repl
  */
 export const draftSendQueueSchema = z.object({
   at: isoDateSchema, by: idSchema, auto: z.boolean().optional(), kind: z.enum([SAMPLE_YES]).optional(), accountId: idSchema.optional(), version: isoDateSchema, notBefore: isoDateSchema,
+  /** "Send later": the person asked for it to go no earlier than this (working hours, caps and spacing still apply on top). */
+  sendAt: isoDateSchema.optional(),
   attempts: z.number().int().nonnegative().default(0), lastError: z.string().max(300).optional(),
 });
 export type DraftSendQueue = z.infer<typeof draftSendQueueSchema>;
@@ -92,6 +94,10 @@ export type DraftAutoSend = z.infer<typeof draftAutoSendSchema>;
  * - "unqueue": take drafts back out of the send queue.
  * Each draft answers on its own: one that can't be done is skipped with the reason in plain words.
  */
+/** A "send later" time as the person picks it: a local date and time in the venture's time zone. */
+export const SEND_AT_PATTERN = /^\d{4}-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])T([01]\d|2[0-3]):[0-5]\d$/;
+/** How far ahead "send later" may go. */
+export const SEND_AT_MAX_DAYS = 30;
 export const DRAFT_BATCH_ACTIONS = ["approve", "approve_and_send", "send", "unqueue"] as const;
 export const draftBatchInputSchema = z.object({
   action: z.enum(DRAFT_BATCH_ACTIONS),
@@ -99,6 +105,13 @@ export const draftBatchInputSchema = z.object({
   drafts: z.array(z.object({ id: idSchema, expectedUpdatedAt: isoDateSchema.optional() })).min(1).max(50),
   /** The mailbox to send from (the person's default for the venture when left out). */
   accountId: idSchema.optional(),
+  /**
+   * "Send later" ("send" and "approve_and_send" only): a local date and time, "YYYY-MM-DDTHH:mm", read in each draft's venture time zone.
+   * The email goes no earlier than this, inside working hours, the daily cap and the mailbox's spacing. At most 30 days ahead.
+   */
+  sendAt: z.string().regex(SEND_AT_PATTERN, "Pick a date and a time").optional(),
+}).superRefine((value, issue) => {
+  if (value.sendAt && value.action !== "send" && value.action !== "approve_and_send") issue.addIssue({ code: "custom", path: ["sendAt"], message: "Only a send can be scheduled" });
 });
 export const DRAFT_BATCH_OUTCOMES = ["approved", "queued", "approved_and_queued", "unqueued", "skipped"] as const;
 export const draftBatchResultSchema = z.object({

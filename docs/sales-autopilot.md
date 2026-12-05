@@ -142,8 +142,8 @@ connector, so it applies the same rules itself (share the functions where they c
 ## 3. Data
 
 - `sales_settings.autopilot`: the settings.
-- `sales_drafts.sendQueue` (`draftSendQueueSchema`): `{ at, by, auto?, kind?, accountId?, version, notBefore, attempts, lastError? }` on a ready
-  draft that waits to be sent (`kind: "sample_yes"`: the answer to a yes to the practice sample). Index `{ "sendQueue.notBefore": 1 }`
+- `sales_drafts.sendQueue` (`draftSendQueueSchema`): `{ at, by, auto?, kind?, accountId?, version, notBefore, sendAt?, attempts, lastError? }` on a ready
+  draft that waits to be sent (`kind: "sample_yes"`: the answer to a yes to the practice sample; `sendAt`: a person's "send later" pick, section 5b). Index `{ "sendQueue.notBefore": 1 }`
   (sparse/partial) for the worker.
 - `sales_drafts.autoSend` (`draftAutoSendSchema`): `{ kind: "sample_yes", activityId, at, sessionId?, sentAt? }`, set by the autopilot's
   reply step only (never through the API or the connector; any edit removes it). `sentAt`: the app sent it by itself.
@@ -199,15 +199,18 @@ approved brain notes, the lead's facts, and for the judge the page lines. No pro
 export const sendQueueEnabled = (config: { SALES_AUTOPILOT: "on" | "off"; NODE_ENV: string }) => boolean;
 export type EnqueueResult = { queued: true; notBefore: Date } | { queued: false; reason: string };
 /** Puts a ready email draft in the queue to go from ctx.actor's mailbox. Refuses, with the reason in plain words, what a send would refuse. */
-export function enqueueDraft(ctx: SalesCtx, env: ChannelEnv, draft: AppDocument, lead: AppDocument, options?: { auto?: boolean; accountId?: string; now?: Date; gapMs?: () => number; delayMs?: () => number }): Promise<EnqueueResult>;
+export function enqueueDraft(ctx: SalesCtx, env: ChannelEnv, draft: AppDocument, lead: AppDocument, options?: { auto?: boolean; accountId?: string; sendAt?: string; now?: Date; gapMs?: () => number; delayMs?: () => number }): Promise<EnqueueResult>;
+/** A "send later" pick ("YYYY-MM-DDTHH:mm", the venture's local time) as an instant, or why it can't be used. */
+export function sendAtInstant(local: string, cal: WorkCalendar, now: Date): { at: Date } | { reason: string };
 export function unqueueDraft(ctx: SalesCtx, draft: AppDocument, now?: Date): Promise<boolean>;
 export function createSendQueue(options: { database: Database; env: ChannelEnv; pollMs?: number; now?: () => Date; gapMs?: () => number; log?: (line: Record<string, unknown>) => void }): { runOnce(): Promise<number>; start(): void; stop(): Promise<void> };
 ```
 
 - **Enqueue** checks: a first message or the follow-up (a reply is sent from the Inbox, never queued, except the answer to a yes below); email channel; status ready; no `sendLock`; not queued already; `sendBlocker` and the version rule clear; the sender
   may edit the lead; the sender has an enabled mailbox usable for the venture (the given one, else their default); the lead has an email
-  to send to. `notBefore` = the later of now and the sender's last queued `notBefore` for the venture plus the gap, moved into the next
-  working window when it falls outside one. Sets `sendQueue` with `version` = the draft's `updatedAt` **after** this write. Audit
+  to send to. `notBefore` = the later of now and the sender's last queued `notBefore` for the venture plus the gap (only entries queued
+  to go as soon as possible count: never one scheduled for later), moved into the next working window when it falls outside one, then
+  moved past any of the sender's entries less than the gap away (first fit, so a plain queue fits around scheduled ones). Sets `sendQueue` with `version` = the draft's `updatedAt` **after** this write. Audit
   `sales.draft.queue`.
 - **Worker**, every 60 s: drafts with `sendQueue.notBefore <= now`, status ready, no `sendLock`, oldest first, one per sender and
   venture per tick. Outside the working window → `notBefore` moves to the next one. Builds the sender's ctx (`actorFor`, via "app",
@@ -269,13 +272,34 @@ the app sends for it. They need no setting and no key. "Cold" means a first mess
   at DKIM (the selector is not public knowledge), and it does not hold a person's own "Send now" except for a bad address.
 - Under the test runner nothing is looked up unless a test hands in a resolver (`useGuardDnsForTests`).
 
+## 5b. Queue to send and send later (Review)
+
+An approved (or no-approval-needed) ready email, a first message or the follow-up, has **Queue to send** as its main button in the
+Review reader, on a server that sends from the queue; **Send now** (the immediate send through `POST /drafts/:id/send`) is the second
+choice, and skips the queue's spacing (its send still counts toward the day's cap). Both go through every check of `sendDraftThrough`:
+Queue to send is batch action `send` for one draft, with the clicker as the sender, exactly the path "Approve and send" takes.
+
+- **Send later**: a day and a time in the venture's time zone (`sendAt` "YYYY-MM-DDTHH:mm" on the batch). The server reads it with the
+  venture's calendar (`sendAtInstant`): a time more than a minute past is refused ("That time has passed"), a date that doesn't exist is
+  refused, and at most `SEND_AT_MAX_DAYS` (30) ahead. `notBefore` = the first free slot at or after it, inside the working window
+  (an evening pick waits for the next working morning); the cap, warm-up, spacing and pauses still apply when the worker sends, so it
+  can go a little later than picked, never earlier. The pick is kept on the entry (`sendAt`) and in the audit (`sales.draft.queue`
+  metadata `sendAt`). A person's choice only: an `auto` entry or the answer to a yes never carries one. With `approve_and_send` a bad
+  `sendAt` skips the draft before anything is approved.
+- **Queue all**: the Send section says how many emails wait and how many are queued, and "Queue all N" ticks every email there (at most
+  50) and opens the batch bar's question with the count; "Send later" is a tick box in that question (and in "Approve and send N").
+- **Queued**: the reader shows "Queued" (or "Scheduled") with the time it goes, the mailbox (or "your mailboxes, in turn" for the
+  pool), and **Take back** (`unqueue`: the person who queued it, a head or an admin); Send now stays under it. The list keeps queued
+  drafts in the quiet "Sending today" / "Sending soon" section.
+
 ### Several drafts at once: `POST /v1/sales/drafts/batch`
 
 `draftBatchInputSchema` → `draftBatchResultSchema`. A person only (`forbidClaude`). Up to 50 drafts; each answers on its own.
 `approve` follows the single approve route's rules exactly (who may approve, the play's first-batch count). `approve_and_send` approves
 where a person's approval is needed and the caller may give it, then queues each email it can; a draft that can't be queued stays
 approved, with the reason ("WhatsApp is sent by hand", "Connect your mailbox to send from the app"). `send` queues only. `unqueue` is
-for the person who queued it, a head or an admin.
+for the person who queued it, a head or an admin. `sendAt` (actions `send` and `approve_and_send` only; any other action is a 400)
+schedules each queued email no earlier than that local time (section 5b).
 
 ## 6. Status: `GET /v1/sales/autopilot?ventureId=`
 
@@ -298,7 +322,8 @@ them, for example:
 - **Today**: an autopilot strip on top ("Since yesterday: found 10, judged 10, wrote 6, 5 passed the check. 5 wait for your
   approval." with one button to the Review queue); the four stat tiles that repeated the list's filters are gone.
 - **Review**: grouped by what the person does: **Approve**, **Send**, **Fix**, then a quiet line for what Claude is still checking and
-  what is queued to send (with the time). Select all, "Approve and send N". One word per state everywhere.
+  what is queued to send (with the time). Select all, "Approve and send N", "Queue all N" on Send; an approved email's main button is
+  "Queue to send", with "Send later" beside it and "Send now" under it (section 5b). One word per state everywhere.
 - **Inbox**: when the autopilot sorts replies, the reply type arrives filled in and the answer is drafted.
 - **Find leads**: the standing rule on top ("Every working day, find 10 …"), the one-off form under "Run once".
 - **Sales settings**: an Autopilot card (switch, who it works as, the steps, the three sending levels, the daily limit, blockers), and

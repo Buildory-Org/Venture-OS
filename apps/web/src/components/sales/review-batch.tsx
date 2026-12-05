@@ -11,6 +11,7 @@ import { batchDrafts, type DraftBatchResult } from "@/lib/sales-autopilot-api";
 import { accountLine, usableAccounts, useChannelAccounts } from "./channel-model";
 import { useSalesShell } from "./sales-context";
 import { goesAt, number, plural } from "./sales-ui";
+import { defaultSendLater, sendAtOf, SendLaterFields, type SendLater } from "./send-later";
 
 // Approving and sending several Review messages at once (docs/sales-autopilot.md section 5): the bar under the list while rows are
 // ticked, one confirmation that says exactly what happens, then one toast and, for anything skipped, a notice that stays until dismissed.
@@ -53,7 +54,7 @@ export function batchToast(result: DraftBatchResult, action: BatchAction) {
   const queued = result.results.filter((item) => item.outcome === "queued" || item.outcome === "approved_and_queued").length;
   const when = sendWindow(result.firstSendAt, result.lastSendAt);
   const goes = queued ? `${plural(queued, "email")} ${queued === 1 ? "goes" : "go"} ${when}`.trim() : "";
-  const title = action === "send" ? (queued ? `Sending ${plural(queued, "email")}` : "Nothing was sent")
+  const title = action === "send" ? (queued ? `Queued ${plural(queued, "email")}` : "Nothing was queued")
     : approved ? `Approved ${plural(approved, "message")}` : "Nothing was approved";
   const body = [action === "send" ? (queued ? `They go ${when}.` : "") : goes ? `${goes}.` : "", result.skipped ? `${plural(result.skipped, "message")} skipped: see the list.` : ""].filter(Boolean).join(" ");
   toast({ tone: approved || queued ? (result.skipped ? "info" : "success") : "error", title, ...(body ? { body } : {}), duration: result.skipped ? 8000 : 5000 });
@@ -64,13 +65,18 @@ export function batchToast(result: DraftBatchResult, action: BatchAction) {
  * ticked message is an email) and "Approve N". Send: "Send N". Each asks once, naming the mailbox, the spacing and what stays by hand.
  * On a laptop it sticks to the bottom of the list; on a phone it is a bottom sheet.
  */
-export function ReviewBatchBar({ section, drafts, canQueue, onClear, onDone, onRouteMissing }: {
+export function ReviewBatchBar({ section, drafts, canQueue, startWith = null, timeZone, onClear, onDone, onRouteMissing }: {
   section: BatchSection; drafts: ReviewDraft[]; canQueue: boolean; onClear: () => void;
+  /** "Queue all" on the Send section: the bar opens on its question at once. `timeZone`: the venture's, for "Send later". */
+  startWith?: BatchAction | null; timeZone?: string | undefined;
   onDone: (result: DraftBatchResult, action: BatchAction, drafts: ReviewDraft[]) => void; onRouteMissing: () => void;
 }) {
   const { session, ventureName } = useSalesShell();
   const { accounts } = useChannelAccounts(canQueue);
-  const [confirm, setConfirm] = useState<BatchAction | null>(null);
+  const [confirm, setConfirm] = useState<BatchAction | null>(startWith);
+  // "Send later" on a queueing question: off by default (the emails go as soon as the queue lets them).
+  const [laterOn, setLaterOn] = useState(false);
+  const [later, setLater] = useState<SendLater>(() => defaultSendLater(timeZone));
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const questionId = useId();
@@ -98,9 +104,11 @@ export function ReviewBatchBar({ section, drafts, canQueue, onClear, onDone, onR
 
   async function run(action: BatchAction) {
     const list = action === "send" ? emails : drafts;
+    const sendAt = action !== "approve" && laterOn ? sendAtOf(later) : "";
+    if (action !== "approve" && laterOn && !sendAt) { setError("Pick a day and a time, or untick Send later."); return; }
     setBusy(true); setError("");
     try {
-      const result = await batchDrafts({ action, drafts: list.slice(0, BATCH_MAX).map((draft) => ({ id: draft.id, expectedUpdatedAt: draft.updatedAt })) });
+      const result = await batchDrafts({ action, drafts: list.slice(0, BATCH_MAX).map((draft) => ({ id: draft.id, expectedUpdatedAt: draft.updatedAt })), ...(sendAt ? { sendAt } : {}) });
       setConfirm(null);
       onDone(result, action, list);
     } catch (cause) {
@@ -116,7 +124,7 @@ export function ReviewBatchBar({ section, drafts, canQueue, onClear, onDone, onR
   const question: Record<BatchAction, { title: string; body: string; go: string; busy: string }> = {
     approve_and_send: { title: `Approve ${count} and send ${emailCount}?`, body: `${spacing}${handLine}${noBoxFor ? ` ${noBoxFor}those emails are approved but not sent.` : ""}`, go: `Approve and send ${count}`, busy: "Approving…" },
     approve: { title: `Approve ${plural(drafts.length, "message")}?`, body: "They move to Send. Nothing goes out yet.", go: `Approve ${count}`, busy: "Approving…" },
-    send: { title: `Send ${emailCount}?`, body: `${spacing}${noBoxFor ? ` ${noBoxFor}those emails stay here.` : ""}`, go: `Send ${number(emails.length)}`, busy: "Queueing…" },
+    send: { title: `Queue ${emailCount} to send?`, body: `${spacing}${noBoxFor ? ` ${noBoxFor}those emails stay here.` : ""}`, go: `Queue ${number(emails.length)}`, busy: "Queueing…" },
   };
   const over = drafts.length > BATCH_MAX ? `Only the first ${BATCH_MAX} go in one batch.` : "";
 
@@ -125,8 +133,12 @@ export function ReviewBatchBar({ section, drafts, canQueue, onClear, onDone, onR
       {confirm ? <div role="alertdialog" aria-labelledby={questionId} className="vso-fade-enter space-y-2">
         <p id={questionId} className="text-sm font-bold text-neutral-900">{question[confirm].title}</p>
         <p className="text-xs leading-5 text-neutral-600">{question[confirm].body}{over ? ` ${over}` : ""}</p>
+        {confirm !== "approve" && <div className="rounded-xl border border-neutral-200 bg-neutral-50 p-2.5">
+          <label className="flex min-h-8 cursor-pointer items-center gap-2 text-[13px] font-semibold text-neutral-800"><input type="checkbox" checked={laterOn} onChange={(event) => setLaterOn(event.target.checked)} className="h-4 w-4 cursor-pointer accent-[var(--color-primary-700)]" />Send later</label>
+          {laterOn && <SendLaterFields narrow className="pt-2" value={later} onChange={setLater} timeZone={timeZone} several={ventures.length > 1} />}
+        </div>}
         <div className="flex flex-wrap gap-2 pt-1">
-          <button type="button" data-autofocus onClick={() => void run(confirm)} disabled={busy} className={clsx(primaryClass, "max-sm:flex-1")}><ActionLabel busy={busy} busyText={question[confirm].busy} idle={<>{confirm === "approve" ? <Check size={16} aria-hidden="true" /> : <Send size={16} aria-hidden="true" />}{question[confirm].go}</>} /></button>
+          <button type="button" data-autofocus onClick={() => void run(confirm)} disabled={busy} className={clsx(primaryClass, "max-sm:flex-1")}><ActionLabel busy={busy} busyText={question[confirm].busy} idle={<>{confirm === "approve" ? <Check size={16} aria-hidden="true" /> : <Send size={16} aria-hidden="true" />}{confirm !== "approve" && laterOn ? (confirm === "send" ? `Schedule ${number(emails.length)}` : `Approve and schedule ${count}`) : question[confirm].go}</>} /></button>
           <button type="button" onClick={() => setConfirm(null)} disabled={busy} className={clsx(secondaryClass, "max-sm:flex-1")}>Not yet</button>
         </div>
       </div> : <div className="space-y-2">
@@ -137,7 +149,7 @@ export function ReviewBatchBar({ section, drafts, canQueue, onClear, onDone, onR
         <div className="flex flex-wrap gap-2">
           {section === "approve" && canQueue && emails.length > 0 && <button type="button" onClick={() => { setConfirm("approve_and_send"); setError(""); }} className={clsx(primaryClass, "flex-1 whitespace-nowrap")}><Send size={16} aria-hidden="true" />Approve and send {count}</button>}
           {section === "approve" && <button type="button" onClick={() => { setConfirm("approve"); setError(""); }} className={clsx(canQueue && emails.length > 0 ? secondaryClass : primaryClass, "flex-1 whitespace-nowrap")}><Check size={16} aria-hidden="true" />Approve {count}</button>}
-          {section === "send" && <button type="button" onClick={() => { setConfirm("send"); setError(""); }} disabled={!emails.length} className={clsx(primaryClass, "flex-1 whitespace-nowrap")}><Send size={16} aria-hidden="true" />Send {number(emails.length)}</button>}
+          {section === "send" && <button type="button" onClick={() => { setConfirm("send"); setError(""); }} disabled={!emails.length} className={clsx(primaryClass, "flex-1 whitespace-nowrap")}><Send size={16} aria-hidden="true" />Queue {number(emails.length)} to send</button>}
         </div>
       </div>}
       <Notice tone="error" message={error} onDismiss={() => setError("")} className="pt-2" />

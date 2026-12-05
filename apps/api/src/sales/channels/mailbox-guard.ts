@@ -255,8 +255,8 @@ export async function pauseMailbox(db: AppDb, account: AppDocument, pause: { kin
 }
 
 /**
- * Lifts a pause of this kind (a new password, a passing test). The owner's queued emails that were waiting for it are due again now; the
- * queue worker spaces them out and keeps them in working hours as it sends.
+ * Lifts a pause of this kind (a new password, a passing test). The owner's queued emails that were waiting for it are due again now (a scheduled
+ * one at its picked time, never earlier); the queue worker spaces them out and keeps them in working hours as it sends.
  */
 export async function clearPause(db: AppDb, account: AppDocument, kind: PauseKind, now: Date): Promise<boolean> {
   const cleared = await db.collection(ACCOUNTS).updateOne({ _id: account._id, "guard.pauseKind": kind }, { $unset: { "guard.pausedUntil": "", "guard.pausedAt": "", "guard.pauseKind": "", "guard.pauseReason": "" } });
@@ -264,7 +264,9 @@ export async function clearPause(db: AppDb, account: AppDocument, kind: PauseKin
   const ventureIds = Array.isArray(account.ventureIds) ? account.ventureIds.map(String) : [];
   if (typeof account.ownerUserId === "string" && ventureIds.length) {
     // Not an answer to a yes to the practice sample: it keeps its own few minutes (docs/sales-autopilot.md rule 10).
-    await db.collection("sales_drafts").updateMany({ workspaceId: String(account.workspaceId), ventureId: { $in: ventureIds }, "sendQueue.by": account.ownerUserId, "sendQueue.notBefore": { $gt: now }, "sendQueue.kind": { $ne: SAMPLE_YES }, sendLock: null }, { $set: { "sendQueue.notBefore": now } });
+    await db.collection("sales_drafts").updateMany({ workspaceId: String(account.workspaceId), ventureId: { $in: ventureIds }, "sendQueue.by": account.ownerUserId, "sendQueue.notBefore": { $gt: now }, "sendQueue.kind": { $ne: SAMPLE_YES }, sendLock: null },
+      // Never earlier than a person's "send later" pick (docs/sales-autopilot.md section 5b).
+      [{ $set: { "sendQueue.notBefore": { $max: [now, { $ifNull: ["$sendQueue.sendAt", now] }] } } }]);
   }
   return true;
 }

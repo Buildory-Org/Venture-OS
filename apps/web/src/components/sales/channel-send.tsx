@@ -60,9 +60,11 @@ const fill = (body: string, slots: readonly string[], values: readonly string[])
  * Every send names the version the person read (`expectedUpdatedAt`); a draft changed since is refused and `onStale` reads it again (the
  * reader says why). Nothing is retried by itself.
  */
-export function SendBox({ draft, accounts, recipient, window, names, lastFailure, more, startOpen = false, onResult, onFailed, onStale }: {
+export function SendBox({ draft, accounts, recipient, window, names, lastFailure, more, startOpen = false, quiet = false, onResult, onFailed, onStale }: {
   draft: ReviewDraft; accounts: ChannelAccount[]; recipient: string | undefined; window: "open" | "closed" | "unknown"; names: { contact: string; company: string }; lastFailure?: string | undefined;
-  more?: React.ReactNode; startOpen?: boolean; onResult: (result: SendResult, account: ChannelAccount | undefined) => void; onFailed: () => void; onStale: () => void;
+  more?: React.ReactNode; startOpen?: boolean;
+  /** The send queue is the main way (Queue to send): this is the secondary "Send now", with the mailbox picker only once it is pressed. */
+  quiet?: boolean; onResult: (result: SendResult, account: ChannelAccount | undefined) => void; onFailed: () => void; onStale: () => void;
 }) {
   // Cold email (a first message or a follow-up) never goes from a replies-only mailbox; a reply may go from any of them.
   const cold = draft.purpose === "first_touch" || draft.purpose === "follow_up";
@@ -119,20 +121,20 @@ export function SendBox({ draft, accounts, recipient, window, names, lastFailure
   const sendLabel = best ? "Send from the best mailbox" : sendFromLabel(draft.channel, account);
   const fromWords = best ? (cold ? "the best of your mailboxes" : "the mailbox they wrote to") : account ? (draft.channel === "email" ? accountLine(account) : account.label) : "";
   return <div ref={box} className="scroll-mt-4 space-y-3">
-    {accounts.length > 1 && stage === "idle" && <div className="max-w-md"><label htmlFor={`send-from-${draft.id}`} className={labelClass}>Send from</label><Select id={`send-from-${draft.id}`} className={clsx(inputClass, "!min-h-10")} value={account?.id ?? BEST} onChange={(event) => { setAccountId(event.target.value); setStage("idle"); requestId.current = ""; }}>
+    {accounts.length > 1 && (quiet ? stage === "confirm" : stage === "idle") && <div className="max-w-md"><label htmlFor={`send-from-${draft.id}`} className={labelClass}>Send from</label><Select id={`send-from-${draft.id}`} className={clsx(inputClass, "!min-h-10")} value={account?.id ?? BEST} onChange={(event) => { setAccountId(event.target.value); if (!quiet) setStage("idle"); requestId.current = ""; }}>
       {offerBest && <option value={BEST}>{cold ? "Best mailbox (rotates)" : "Best mailbox (the one they wrote to)"}</option>}
       {accounts.map((item) => <option key={item.id} value={item.id} disabled={repliesOnly(item)}>{item.label} · {accountLine(item)}{item.defaultFor.includes(draft.ventureId) ? " (default)" : ""}{repliesOnly(item) ? " (replies only)" : ""}</option>)}
     </Select></div>}
     {account && status && account.status !== "connected" && <p className="flex flex-wrap items-center gap-2 text-xs text-neutral-600"><Badge tone={status.tone}>{status.text}</Badge>{account.status === "needs_attention" ? "It failed its last check. Sending may not work until it is fixed in Channels." : "Not tested yet. It may not work until it is tested in Channels."}</p>}
     {stage === "idle" && <div className="flex items-center gap-2">
-      <button type="button" onClick={start} title={account ? `${account.label} · ${accountLine(account)}` : undefined} className={clsx(primaryClass, "!min-h-11 min-w-0 flex-1 py-2 sm:flex-initial")}><Send size={16} aria-hidden="true" className="shrink-0" /><span className="min-w-0 text-center leading-5 [overflow-wrap:anywhere]">{sendLabel}</span></button>
+      <button type="button" onClick={start} title={account ? `${account.label} · ${accountLine(account)}` : undefined} className={clsx(quiet ? secondaryClass : primaryClass, "!min-h-11 min-w-0 flex-1 py-2 sm:flex-initial")}><Send size={16} aria-hidden="true" className="shrink-0" /><span className="min-w-0 text-center leading-5 [overflow-wrap:anywhere]">{quiet ? "Send now" : sendLabel}</span></button>
       {more}
     </div>}
     {stage === "idle" && needsTemplate && <p className="text-xs leading-5 text-neutral-600">They haven&apos;t written on WhatsApp in the last 24 hours, so WhatsApp only takes an approved template: you pick one next, and it goes instead of this text.</p>}
 
     {stage === "confirm" && <div role="alertdialog" aria-label="Confirm sending" className="vso-fade-enter rounded-2xl border border-primary-200 bg-primary-50 p-3.5 sm:p-4">
       <p className="text-sm font-bold text-neutral-900 [overflow-wrap:anywhere]">Send this {channelWord} to {recipient || "them"} from {fromWords}?</p>
-      <p className="mt-1 text-xs leading-5 text-neutral-600">{best && cold ? "The app picks the mailbox: the next one in turn with room today (a follow-up goes from the mailbox the first email went from). " : ""}It goes out now, exactly as written. {draft.channel === "email" ? "Replies come back to your inbox and to the Inbox here." : "Their replies come back to the Inbox here."}</p>
+      <p className="mt-1 text-xs leading-5 text-neutral-600">{best && cold ? "The app picks the mailbox: the next one in turn with room today (a follow-up goes from the mailbox the first email went from). " : ""}It goes out now, exactly as written{quiet ? ", outside the queue: no spacing from your other emails" : ""}. {draft.channel === "email" ? "Replies come back to your inbox and to the Inbox here." : "Their replies come back to the Inbox here."}</p>
       <div className="mt-3 flex flex-wrap gap-2"><button type="button" onClick={() => void send()} disabled={busy} className={clsx(primaryClass, "max-sm:flex-1")}><ActionLabel busy={busy} busyText="Sending…" idle={<><Send size={16} aria-hidden="true" />Send now</>} /></button><button type="button" onClick={() => { setStage("idle"); setError(""); }} disabled={busy} className={clsx(secondaryClass, "max-sm:flex-1")}>Not yet</button></div>
     </div>}
     {stage === "template" && account && <TemplatePicker account={account} note={templateNote} names={names} busy={busy} onSend={(template) => void send(template)} onCancel={() => { setStage("idle"); setError(""); }} />}

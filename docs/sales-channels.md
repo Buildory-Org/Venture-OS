@@ -331,7 +331,15 @@ finder's reader: robots.txt respected, public addresses only, one page per host 
   channel (the video page's owner). It reads the video's description only when the video is the lead's own (a lead found as a guest on
   someone else's show never gets the host's email), and the channel's About page (description and links). YouTube's robots.txt allows both,
   and nothing behind a sign-in is read. Then it reads the lead's own website, or the first site the channel links to that isn't a platform
-  (calendly, linktree, apple.co …). It keeps every email, phone, WhatsApp number,
+  (calendly, apple.co …). Stores, course and checkout platforms and link-in-bio pages (`finder/extract.ts` `STORE_PLATFORMS`: Selfany,
+  Gumroad, Stan, Kajabi, Teachable, Podia, Linktree, Beacons …, with their subdomains) are never read, not even as the lead's website:
+  their Instagram, LinkedIn, WhatsApp, support address and contact form are the platform's own (`isNotCompanyHost` includes them, so enrich
+  runs, the finder's search and the autopilot skip them too). A home page that moved to one of them gives nothing; one that moved to the
+  company's own new domain still counts. A site the channel only links to counts as the creator's own when it shows it (`ownedSite`): one
+  of its pages links back to the channel (its @handle in any of YouTube's link forms, or its channel id) or to an Instagram or LinkedIn
+  profile the channel itself lists, or the site's name (the label before its ending) is the handle or the lead's name; until then nothing
+  on it is taken and it is never filled in as the website. It keeps every email,
+  phone, WhatsApp number,
   contact form and Instagram or LinkedIn profile the lead publishes, each with its page, merged like an enrich run (`enrichEngineLead`,
   worker "scan"): new routes added, nothing a person typed overwritten, the website filled only when empty, a note on the lead listing what
   was added. The lead is stamped `reachScan {at, read, wanted, added, tries}`; a scan that could read nothing it wanted (a consent wall, a

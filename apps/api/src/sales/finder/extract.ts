@@ -24,8 +24,23 @@ const under = (host: string, list: readonly string[]) => list.some((domain) => h
 const MORE_DIRECTORIES = ["idbf.in", "all.biz", "globallinker.com", "rocketreach.co", "mappls.com", "bharatibiz.com", "indian-traders.com", "zaubacorp.com", "tofler.in", "dnb.com", "crunchbase.com", "zoominfo.com", "apollo.io", "tracxn.com", "alibaba.com", "made-in-china.com", "dial4trade.com", "yellowpages.in", "asklaila.com", "grotal.com", "magicpin.in", "ambitionbox.com", "glassdoor.com", "glassdoor.co.in", "naukri.com", "google.com", "bing.com", "yelp.com", "trustpilot.com", "twitter.com", "x.com", "wa.me", "whatsapp.com", "github.com"];
 const PUBLISHERS = ["indiatimes.com", "thehindu.com", "hindustantimes.com", "ndtv.com", "business-standard.com", "livemint.com", "moneycontrol.com", "indianexpress.com", "financialexpress.com", "thehindubusinessline.com", "deccanherald.com", "news18.com", "outlookindia.com", "scroll.in", "medium.com", "substack.com", "scribd.com", "slideshare.net", "issuu.com"];
 const MARKET_RESEARCH = ["mordorintelligence.com", "imarcgroup.com", "grandviewresearch.com", "marketsandmarkets.com", "6wresearch.com", "kenresearch.com", "expertmarketresearch.com", "fortunebusinessinsights.com", "alliedmarketresearch.com", "researchandmarkets.com", "statista.com", "ibisworld.com", "technavio.com", "precedenceresearch.com", "marketresearchfuture.com"];
-/** A host that is never one company's own website: the search engines' blocklist plus the directories above. */
-export const isNotCompanyHost = (host: string) => isDirectory(host) || under(host, MORE_DIRECTORIES);
+/**
+ * Stores, course and membership platforms, checkout and payment pages, and link-in-bio pages that creators and companies sell or link
+ * through (any of their subdomains too). A page on them is the platform's: its Instagram, LinkedIn, WhatsApp, support address and contact
+ * form are the platform's own, never a lead's. (2026-12-03: a creator's YouTube About page linked his academy on Selfany, and the
+ * ways-to-reach scan took Selfany's Instagram, LinkedIn, WhatsApp, support email and contact form as his.) Hosts where an account's
+ * subdomain is the business's own site with its own footer (a Shopify store, a Carrd page) are not here.
+ */
+export const STORE_PLATFORMS = [
+  "selfany.com", "gumroad.com", "gum.co", "stan.store", "kajabi.com", "mykajabi.com", "teachable.com", "podia.com", "thinkific.com", "learnworlds.com", "learnyst.com", "skool.com", "whop.com",
+  "patreon.com", "payhip.com", "lemonsqueezy.com", "ko-fi.com", "buymeacoffee.com", "fourthwall.com", "samcart.com", "thrivecart.com", "systeme.io", "kartra.com", "clickfunnels.com",
+  "myclickfunnels.com", "kit.com", "ck.page", "convertkit.com", "flodesk.com", "circle.so", "mn.co", "mightynetworks.com", "graphy.com", "tagmango.com", "exlyapp.com", "cosmofeed.com",
+  "topmate.io", "superprofile.bio", "selar.co", "selar.com", "paystack.com", "paystack.shop", "flutterwave.com", "instamojo.com", "myinstamojo.com", "imjo.in", "pages.razorpay.com", "razorpay.me",
+  "rzp.io", "buy.stripe.com", "checkout.stripe.com", "linktr.ee", "linktree.com", "beacons.ai", "beacons.page", "bio.link", "lnk.bio", "campsite.bio", "hoo.be", "linkin.bio", "solo.to", "tap.bio",
+  "snipfeed.co", "komi.io",
+];
+/** A host that is never one company's own website: the search engines' blocklist plus the directories and the store and link platforms above. */
+export const isNotCompanyHost = (host: string) => isDirectory(host) || under(host, MORE_DIRECTORIES) || under(host, STORE_PLATFORMS);
 
 const LISTICLE = /^\s*(the\s+)?(top|best)\s+\d{1,3}\b|\b(top|best)\s+\d{1,3}\s+\w+|\blist of\b|\bmarket (size|share|report|research|analysis|outlook|trends?|forecast)\b|\bindustry (report|analysis|outlook)\b|\bcagr\b/i;
 const ARTICLE_PATH = /\/(19|20)\d{2}\/\d{1,2}\/|\/(blog|blogs|news|article|articles|story|stories|post|posts)\/[^/?#]+|articleshow|\.cms(\?|$)/i;

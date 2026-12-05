@@ -14,8 +14,8 @@ import type { SalesCtx } from "../src/sales/ctx.js";
 import { createReader, nodeFetch, type Reader } from "../src/sales/finder/fetch.js";
 import { checkLead, dueFilter, pageHasAddress, pageText, saveCheck, stampRoutes, unprovenReason } from "../src/sales/reach/address-check.js";
 import { videosPage } from "./youtube-fixtures.js";
-import { YOUTUBE_PAGE_BYTES, scanAndSave, scanDueFilter, youtubeAbout, youtubeChannelOf, youtubeVideoDescription, youtubeVideoOf } from "../src/sales/reach/scan.js";
-import { contactRoutes, socialProfile } from "../src/sales/finder/extract.js";
+import { YOUTUBE_PAGE_BYTES, notTheirSite, ownedSite, scanAndSave, scanDueFilter, youtubeAbout, youtubeChannelOf, youtubeVideoDescription, youtubeVideoOf } from "../src/sales/reach/scan.js";
+import { contactRoutes, isNotCompanyHost, socialProfile } from "../src/sales/finder/extract.js";
 import { parseHtml } from "../src/sales/finder/html.js";
 import { TEST_POSTAL_ADDRESS, withSalesApp } from "./mcp-sales-harness.js";
 
@@ -508,6 +508,93 @@ test("a lead outside India keeps no phone read from page text (it would be taken
     assert.deepEqual(await kinds("lead-au"), ["instagram", "whatsapp"]);
     assert.deepEqual(await kinds("lead-in"), ["instagram", "phone", "whatsapp"]);
   }, "reach_phone");
+});
+
+// A store's home page as Selfany's looks to the reader: the platform's own Instagram, LinkedIn, WhatsApp, support address and contact form.
+const storeHome = (brand: string, phone: string) => `<html><head><title>${brand}: sell your courses and digital products</title></head><body><h1>Start selling today</h1><a href="/contact">Contact us</a><footer><a href="https://www.instagram.com/${brand}hq/">Instagram</a><a href="https://www.linkedin.com/company/${brand}/">LinkedIn</a><a href="https://wa.me/${phone}">WhatsApp</a><a href="mailto:support@${brand}.com">support@${brand}.com</a></footer></body></html>`;
+const storeContact = (brand: string) => `<html><body><h1>Contact ${brand}</h1><p>Email support@${brand}.com</p><form><input name="name"><input name="email"><textarea name="message"></textarea><button>Send enquiry</button></form></body></html>`;
+const hostOf = (url: string) => { try { return new URL(url).hostname.toLowerCase(); } catch { return ""; } };
+
+test("a site counts as a lead's own only when it is: stores, checkout and link pages never are; a site the channel links to must link back or carry its name", () => {
+  for (const host of ["selfany.com", "academy.selfany.com", "gumroad.com", "jo.gumroad.com", "stan.store", "jo.mykajabi.com", "jo.teachable.com", "podia.com", "linktr.ee", "beacons.ai", "selar.co", "buy.stripe.com", "instagram.com", "youtube.com", "indiamart.com", ""]) assert.equal(notTheirSite(host), true, host);
+  for (const host of ["coachco.example", "personalfinancecircle.com", "acmepumps.in", "acme.myshopify.com", "jo.carrd.co", "stripe.com"]) assert.equal(notTheirSite(host), false, host);
+  // The finder's enrich runs, its search and the autopilot skip the same stores: none is a company's own site.
+  for (const host of ["selfany.com", "stan.store", "jo.teachable.com", "linktr.ee"]) assert.equal(isNotCompanyHost(host), true, host);
+  const owner = { channels: ["https://www.youtube.com/@Ada_Invests"], channelId: "UCadaInvests000000000aa", profiles: new Set(["https://www.instagram.com/ada.invests/"]), names: ["Ada Invests Ltd"] };
+  const pageOf = (url: string, body: string) => parseHtml(`<html><body>${body}</body></html>`, url);
+  const linking = (body: string) => ownedSite([pageOf("https://plans.example/", body)], "plans.example", owner);
+  assert.equal(linking(`<a href="https://youtube.com/@ada_invests/videos">My videos</a>`), true, "links back to the channel (any case, any of its pages)");
+  assert.equal(linking(`<a href="https://www.youtube.com/channel/UCadaInvests000000000aa">YouTube</a>`), true, "links back by channel id");
+  assert.equal(linking(`<a href="https://www.youtube.com/c/AdaInvests">YouTube</a>`), true, "links back in YouTube's older /c/ form");
+  assert.equal(linking(`<a href="https://www.youtube.com/user/adainvests">YouTube</a>`), true, "and its /user/ form");
+  assert.equal(linking(`<a href="https://instagram.com/ada.invests">IG</a>`), true, "links to the Instagram the channel lists");
+  assert.equal(linking(`<a href="https://www.youtube.com/@ada_invests_fan">A fan</a><a href="https://www.instagram.com/plans_hq/">IG</a>`), false, "another channel and another account prove nothing");
+  assert.equal(ownedSite([pageOf("https://plans.example/", `<a href="https://www.youtube.com/@ada_invests">YouTube</a>`)], "plans.example", { ...owner, channels: ["https://www.youtube.com/channel/UCadaInvests000000000aa", "https://www.youtube.com/@ada_invests"] }), true, "a channel known by its id links back by the @handle its About page names");
+  assert.equal(ownedSite([parseHtml(storeHome("shopfront", "447700900123"), "https://shopfront.example/")], "shopfront.example", owner), false, "a store's own home page");
+  // The site's name: the label before its ending, the handle or the lead's name; a long name may start a longer one.
+  for (const host of ["adainvests.com", "academy.adainvests.co.uk", "adainvestsltd.ng", "adainvestsacademy.com"]) assert.equal(ownedSite([], host, owner), true, host);
+  for (const host of ["adainvests.learnyst.example", "plans.example", "ada.example"]) assert.equal(ownedSite([], host, owner), false, `${host}: an account on someone else's platform, or another name`);
+  assert.equal(ownedSite([], "investopedia.com", { channels: ["https://www.youtube.com/@invest"], profiles: new Set<string>(), names: ["Invest"] }), false, "a short name inside a sponsor's name is no proof");
+  assert.equal(ownedSite([], "ada.example", { channels: [], profiles: new Set<string>(), names: ["Ada"] }), false, "a short name is no proof");
+});
+
+test("the scan never takes a store's, checkout's or link page's routes as the creator's: Selfany is never read, an unknown store that doesn't link back gives nothing, a website that moved to a link page gives nothing (one that moved to its own new domain still counts)", { skip }, async () => {
+  await withSalesApp(async ({ db, database }) => {
+    const now = new Date();
+    const lead = async (id: string, fields: Record<string, unknown>) => {
+      await db.collection("opportunities").insertOne({ _id: id, workspaceId: "workspace-a", ventureId: "venture-a", pipelineId: "pipeline-a", companyName: `Lead ${id}`, contactName: "", ownerId: "user-member", stage: "identified", country: "United Kingdom", contactRoutes: [], tags: [], deletedAt: null, createdAt: now, updatedAt: now, ...fields });
+    };
+    // The 2026-12-03 case: the channel's About page links the creator's academy and course on Selfany, and his own Instagram.
+    await lead("lead-pfc", { companyName: "Personal Finance Circle", contactName: "Femi Olaniyan", website: "https://www.youtube.com/@personalfinancecircle" });
+    // A creator found from their own video (no website yet) whose About page links a store on a platform the list doesn't name.
+    // It still holds the store's Instagram an older scan saved: that is no proof the store is the creator's.
+    await lead("lead-tola", { companyName: "Money With Tola", source: "https://www.youtube.com/watch?v=TOLATOLA001", observedSignal: "Channel: https://www.youtube.com/@moneywithtola. Budgeting.", contactRoutes: [{ kind: "instagram", value: "https://www.instagram.com/shopfronthq/", sourceUrl: "https://shopfront.example/" }] });
+    // A creator found the same way whose About page links their own site, which links back to the channel by its id.
+    await lead("lead-ada", { companyName: "Ada Invests", source: "https://www.youtube.com/watch?v=ADAADAADA01", observedSignal: "Channel: https://www.youtube.com/@ada_invests. Index funds." });
+    // A company whose website now sends visitors to its Linktree, and one whose website is a store page.
+    await lead("lead-moved", { companyName: "Moved Co", website: "https://movedco.example" });
+    await lead("lead-stan", { companyName: "Stan Creator", website: "https://stan.store/creator" });
+    // A company whose old domain now sends visitors to its new one: still its own site.
+    await lead("lead-rebrand", { companyName: "Rebrand Co", website: "https://oldname.example" });
+
+    const { reader, asked } = standInReader({
+      "https://www.youtube.com/@personalfinancecircle/about": aboutPage("Money lessons every week.", [["PFC Academy", "selfany.com/s/PFCAcademy"], ["Stock market course", "selfany.com/stockmarket"], ["Instagram", "instagram.com/personalfinancecircle"]]),
+      "https://www.youtube.com/@personalfinancecircle/videos": videosPage([["PFCPFCPFC01", "Pay yourself first", "2 days ago", "11:20"]]),
+      "https://selfany.com/": storeHome("selfany", "447590537567"),
+      "https://selfany.com/contact": storeContact("selfany"),
+      "https://www.youtube.com/watch?v=TOLATOLA001": `{"ownerProfileUrl":"http://www.youtube.com/@moneywithtola","shortDescription":"My budgeting course is in the description."}`,
+      "https://www.youtube.com/@moneywithtola/about": aboutPage("Budgeting, plainly.", [["My course", "shopfront.example/s/tola-budget"], ["Instagram", "instagram.com/moneywithtola"]]),
+      "https://www.youtube.com/@moneywithtola/videos": videosPage([["TOLATOLA001", "Budget in 10 minutes", "5 days ago", "10:00"]]),
+      "https://shopfront.example/": storeHome("shopfront", "447700900123"),
+      "https://shopfront.example/contact": storeContact("shopfront"),
+      "https://www.youtube.com/watch?v=ADAADAADA01": `{"ownerProfileUrl":"http://www.youtube.com/@ada_invests","shortDescription":"Index funds explained."}`,
+      "https://www.youtube.com/@ada_invests/about": `${aboutPage("Investing for beginners.", [["Website", "adaplans.example/start"]])}<script>{"metadata":{"channelMetadataRenderer":{"title":"Ada Invests","externalId":"UCadaInvests000000000aa"}}}</script>`,
+      "https://www.youtube.com/@ada_invests/videos": videosPage([["ADAADAADA01", "Index funds explained", "1 week ago", "15:00"]]),
+      "https://adaplans.example/": `<html><body><h1>Ada's plans</h1><p>Write to <a href="mailto:hello@adaplans.example">hello@adaplans.example</a></p><a href="https://www.youtube.com/channel/UCadaInvests000000000aa">YouTube</a></body></html>`,
+      "https://movedco.example/": { redirect: "https://linktr.ee/movedco", html: `<html><body><a href="https://www.instagram.com/linktree/">Instagram</a><a href="mailto:support@linktr.ee">Help</a><a href="https://www.linkedin.com/company/linktree/">LinkedIn</a></body></html>` },
+      "https://stan.store/": storeHome("stan", "447700900456"),
+      "https://oldname.example/": { redirect: "https://newname.example/", html: `<html><body><p>Orders: <a href="mailto:sales@newname.example">sales@newname.example</a></p></body></html>` },
+    });
+    for (const id of ["lead-pfc", "lead-tola", "lead-ada", "lead-moved", "lead-stan", "lead-rebrand"]) await scanAndSave(database, reader, (await db.collection("opportunities").findOne({ _id: id }))!, now, new AbortController().signal);
+    const saved = async (id: string) => (await db.collection("opportunities").findOne({ _id: id }))!;
+    const routesOf = async (id: string) => ((await saved(id)).contactRoutes as { kind: string; value: string; sourceUrl?: string }[]).map((route) => `${route.kind} ${route.value} (${route.sourceUrl})`);
+
+    assert.ok(!asked.some((url) => hostOf(url).endsWith("selfany.com") || hostOf(url).endsWith("stan.store")), `a store platform is never read: ${asked.join(", ")}`);
+    assert.deepEqual(await routesOf("lead-pfc"), ["instagram https://www.instagram.com/personalfinancecircle/ (https://www.youtube.com/@personalfinancecircle/about)"], "only his own Instagram, from his own About page");
+    assert.equal((await saved("lead-pfc")).website, "https://www.youtube.com/@personalfinancecircle");
+
+    assert.ok(asked.includes("https://shopfront.example/"), "an unknown store is read, to see whose it is");
+    assert.deepEqual(await routesOf("lead-tola"), ["instagram https://www.instagram.com/shopfronthq/ (https://shopfront.example/)", "instagram https://www.instagram.com/moneywithtola/ (https://www.youtube.com/@moneywithtola/about)"], "the store's footer routes are not the creator's (the old one stays for a person to remove)");
+    assert.equal((await saved("lead-tola")).website, undefined, "a store is never filled in as the creator's website");
+
+    assert.deepEqual(await routesOf("lead-ada"), ["email hello@adaplans.example (https://adaplans.example/)"], "her own site links back to her channel: its email is hers");
+    assert.equal((await saved("lead-ada")).website, "https://adaplans.example/", "and it becomes her website");
+
+    assert.deepEqual(await routesOf("lead-moved"), [], "a home page that moved to Linktree gives nothing");
+    assert.deepEqual([(await saved("lead-moved")).reachScan.read, (await saved("lead-moved")).reachScan.added], [1, 0], "it was read (not tried again), and nothing was added");
+    assert.deepEqual(await routesOf("lead-stan"), [], "a website on a store platform is never read");
+    assert.deepEqual(await routesOf("lead-rebrand"), ["email sales@newname.example (https://newname.example/)"], "a move to the company's own new domain keeps its routes");
+  }, "reach_stores");
 });
 
 test("review fixes: a later \"no\" is a person's to read, an unsubscribe from a shared address is still honoured, and a queued email waits (not dropped) while the address is missing", { skip }, async () => {

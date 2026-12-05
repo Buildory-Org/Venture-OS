@@ -12,7 +12,7 @@ import { requireWriter } from "../access.js";
 import { auditSales, settingsFor, type SalesCtx } from "../ctx.js";
 import { needsPersonApproval, reviewOutcome } from "../drafts.js";
 import { defined, loadLead } from "../leads.js";
-import { PRICE_IN_TEXT, linkProblem, strictLinkProblem } from "../message-rules.js";
+import { PRICE_IN_TEXT, carriesSampleLink, linkProblem, strictLinkProblem } from "../message-rules.js";
 import { sendableSample } from "../samples.js";
 import { notifyApprovalNeeded } from "../notify.js";
 import { DATA_RULE, dataBlock, leadBlock, rulesText, type OfferContext } from "./prompt.js";
@@ -41,13 +41,13 @@ const CHECKS = [
 ].join("\n");
 
 /**
- * For a reply that may carry the lead's practice sample link (docs/sales-samples.md), and for the one answer that goes out by itself
- * (rule 10, `autoSend`): what the reviewer is told on top of the checks.
+ * For a reply or an Instagram first message that may carry the lead's practice sample link (docs/sales-samples.md), and for the one
+ * answer that goes out by itself (rule 10, `autoSend`): what the reviewer is told on top of the checks.
  */
 function sampleChecks(draft: AppDocument, lead: AppDocument): string[] {
-  const sample = draft.purpose === "reply" ? sendableSample(lead) : undefined;
+  const sample = carriesSampleLink(draft.purpose, draft.channel) ? sendableSample(lead) : undefined;
   if (!sample) return [];
-  const allowed = `This reply may carry one more link besides check 4's: their practice sample, ${sample.link}, once, on its own line.`;
+  const allowed = `This ${draft.purpose === "reply" ? "reply" : "Instagram first message"} may carry one more link besides check 4's: their practice sample, ${sample.link}, once, on its own line.`;
   if (draft.autoSend?.kind !== SAMPLE_YES) return [allowed];
   return [allowed, [
     "This answer goes out by itself, without a person reading it, because their message was taken as a clear yes to the practice sample. Also fail it when:",
@@ -79,8 +79,8 @@ export function draftProblems(draft: AppDocument, lead: AppDocument): string[] {
   const problems: string[] = [];
   if (lead.doNotContact) problems.push("The lead is on the do-not-contact list: this must not be sent");
   if (draft.channel === "email" && !String(draft.subject ?? "").trim()) problems.push("An email needs a subject");
-  // A reply may carry the lead's approved sample link (docs/sales-samples.md); no other message may.
-  const sample = draft.purpose === "reply" ? sendableSample(lead) : undefined;
+  // A reply or an Instagram first message may carry the lead's approved sample link (docs/sales-samples.md); no other message may.
+  const sample = carriesSampleLink(draft.purpose, draft.channel) ? sendableSample(lead) : undefined;
   const allowed = sample ? [sample.link] : [];
   const links = linkProblem(body, String(draft.channel), allowed) ?? strictLinkProblem(body, draft.channel === "email", allowed) ?? strictLinkProblem(String(draft.subject ?? ""), false);
   if (links) problems.push(links);

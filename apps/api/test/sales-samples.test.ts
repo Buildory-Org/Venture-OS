@@ -2,7 +2,8 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { driveFileId, sampleLinkIn, salesSettingsSchema } from "@venture-studio/contracts";
 import { MESSAGE_WAITS_FOR_SAMPLE, sendBlocker } from "../src/sales/drafts.js";
-import { linkProblem, strictLinkProblem } from "../src/sales/message-rules.js";
+import { carriesSampleLink, linkProblem, strictLinkProblem } from "../src/sales/message-rules.js";
+import { draftProblems } from "../src/sales/autopilot/review.js";
 import { YOUTUBE_SITE, channelVideos, channelWebsitePattern, daysAgo, uploadsFrom, youtubeChannelOf } from "../src/sales/reach/youtube-links.js";
 import { videosPage } from "./youtube-fixtures.js";
 import { useSampleCheckForTests } from "../src/sales/samples.js";
@@ -33,6 +34,19 @@ test("sample links: a Drive file link in either share form, never a look-alike; 
     assert.ok(!sampleLinkIn(`Here: ${sneaky}`, VIEW), `not shared by ${sneaky}`);
   }
   assert.equal(linkProblem(`Here: drive.google.com/file/d/${FILE}/view.`, "email", [VIEW]) ?? strictLinkProblem(`Here: drive.google.com/file/d/${FILE}/view.`, true, [VIEW]), undefined, "a full stop after it ends the sentence");
+});
+
+test("an Instagram first message may carry the approved sample's link (owner, 5 Dec 2026); an email first message, a follow-up or an unapproved sample never", () => {
+  assert.deepEqual([carriesSampleLink("reply", "email"), carriesSampleLink("first_touch", "instagram"), carriesSampleLink("first_touch", "email"), carriesSampleLink("follow_up", "instagram"), carriesSampleLink("first_touch", "linkedin")], [true, true, false, false, false]);
+  const lead = { _id: "l", stage: "approved_for_contact", sample: { link: VIEW, state: "approved" } };
+  const dm = { _id: "d", status: "in_review", channel: "instagram", purpose: "first_touch", body: `Hi Jo, I cut a short from your terms video. Practice only, not posted.\n${VIEW}\nWant one from your next video?` };
+  assert.deepEqual(draftProblems(dm, lead), []);
+  assert.deepEqual(draftProblems(dm, { ...lead, sample: { link: VIEW, state: "shared" } }), [], "shared already: still its own link");
+  assert.match(draftProblems({ ...dm, body: dm.body.replace(VIEW, SECOND) }, lead).join(" "), /link/, "another Drive file");
+  assert.match(draftProblems({ ...dm, body: `${dm.body}\nhttps://example.com/more` }, lead).join(" "), /link/, "any other link besides it");
+  assert.match(draftProblems(dm, { ...lead, sample: { link: VIEW, state: "to_approve" } }).join(" "), /link/, "not approved yet");
+  assert.match(draftProblems({ ...dm, channel: "email", subject: "Your reel" }, lead).join(" "), /link/, "an email first message");
+  assert.match(draftProblems({ ...dm, purpose: "follow_up" }, lead).join(" "), /link/, "a follow-up");
 });
 
 test("the send block: with the venture's setting on, a first message waits for an approved sample; follow-ups and replies don't", () => {

@@ -6,7 +6,7 @@ mention it or carry its link.
 
 Code: `apps/api/src/sales/samples.ts` (attach, approve, remove, the link check, the Samples list, the Samples board and making a sample),
 `sales/reach/youtube-links.ts` and `reach/scan.ts` (a creator's uploads), `sales/drafts.ts` (`sendBlocker`),
-`sales/message-rules.ts` (the one link a reply may carry), `sales/leads.ts` (`applyActivity` marks a sample shared),
+`sales/message-rules.ts` (the one link a reply or an Instagram first message may carry), `sales/leads.ts` (`applyActivity` marks a sample shared),
 `sales/autopilot/runner.ts`, `replies.ts` and `sample-yes.ts` (the answer to a yes that goes by itself). Tests:
 `apps/api/test/sales-samples.test.ts`, the sample cases in `sales-autopilot.test.ts` and `sales-send-queue.test.ts`.
 
@@ -54,12 +54,13 @@ One sample per lead, kept on the lead as `sample`:
 
 ## 4. The one link a message may carry
 
-Claude's messages carry no links, except one wa.me line at the end of an email (`message-rules.ts`). A reply is the one exception: it
-may carry the lead's approved sample link, so "yes, send it" gets the reel. The allowance is passed only for replies (the connector's
-`save_draft` and `revise_draft`, the autopilot's reply drafts and its review), only when the sample is approved or shared, and only as
-that file's own share link (`isSampleLink`: drive.google.com/file/d/<id>[/view] or drive.google.com/open?id=<id>, the same id, at most a
-`usp` parameter). A Google redirect, a form, a folder, a longer id, another file, or any other link is still refused. A first
-message or a follow-up never carries it. Reply drafts are sent by a person, with one exception: with the venture's "Send the sample
+Claude's messages carry no links, except one wa.me line at the end of an email (`message-rules.ts`). Two messages may carry the
+lead's approved sample link (`carriesSampleLink`): a reply, so "yes, send it" gets the reel, and an Instagram first message (the owner,
+5 Dec 2026: Instagram has no link restriction, so the DM carries the reel; offer version 7 of "Free first edit for creators"). The
+allowance is passed only for those (the connector's `save_draft` and `revise_draft`, the autopilot's reply drafts and its review), only
+when the sample is approved or shared, and only as that file's own share link (`isSampleLink`: drive.google.com/file/d/<id>[/view] or
+drive.google.com/open?id=<id>, the same id, at most a `usp` parameter). A Google redirect, a form, a folder, a longer id, another file,
+or any other link is still refused. An email first message or any follow-up never carries it. Reply drafts are sent by a person, with one exception: with the venture's "Send the sample
 link by itself" switch on, a creator's clear yes to the sample gets the answer that carries its link a few minutes later, by email or on
 Instagram, after the server's own checks (`sales/autopilot/sample-yes.ts`, docs/sales-autopilot.md rule 10). That answer carries the link
 exactly once and no other link, not even a wa.me line. The app never queues or sends any other reply by itself.

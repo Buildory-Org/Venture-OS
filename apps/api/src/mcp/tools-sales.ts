@@ -4,7 +4,7 @@ import { clean, clip, compact, localTime, ToolError, validTimeZone } from "./for
 import { id, type Look, once, READ_ONLY, type Register, requestIdField, timezoneField, type ToolContext, writes } from "./kit.js";
 import { LEGACY_BRAIN_KINDS } from "../sales/offers.js";
 import { CHANNEL_WORDS, PURPOSE_WORDS, channelWithArticle, firstMessageStillDue, isOpenDraft, isWhatsappDecided } from "../sales/drafts.js";
-import { PRICE_IN_TEXT, linkProblem } from "../sales/message-rules.js";
+import { PRICE_IN_TEXT, carriesSampleLink, linkProblem } from "../sales/message-rules.js";
 import { LINKEDIN_PERSON } from "../sales/autopilot/write.js";
 import { channelKey, youtubeChannelOf } from "../sales/reach/youtube-links.js";
 import { cityKey, isSharedDomain, sameCity } from "../sales/suppression.js";
@@ -729,8 +729,8 @@ export function registerSalesTools(tool: Register, ctx: ToolContext, look: Look)
     if (input.channel === "whatsapp" && !lead.whatsappOptIn) throw new ToolError("No cold first WhatsApp: the lead has not opted in (they message us first, or say yes on a call or by email). Write an email that ends with the wa.me link line, or a call opener.", 409);
     if (input.channel === "email" && !input.subject) throw new ToolError("An email draft needs a subject.");
     if (input.purpose === "follow_up" && lead.stage === "contacted" && (detail.drafts as any[]).some((item) => item.purpose === "follow_up" && item.status === "sent")) throw new ToolError("This lead already had its one follow-up. Sequences stop there: a person decides what comes next.", 409);
-    // A reply may carry the lead's approved sample link (docs/sales-samples.md); nothing else may, and no other message may carry it.
-    const linkIssue = linkProblem(input.body, input.channel, input.purpose === "reply" ? sampleLinks(lead) : []);
+    // A reply or an Instagram first message may carry the lead's approved sample link (docs/sales-samples.md); no other link, and no other message.
+    const linkIssue = linkProblem(input.body, input.channel, carriesSampleLink(input.purpose, input.channel) ? sampleLinks(lead) : []);
     if (linkIssue) throw new ToolError(linkIssue);
     // The same text saved twice in this conversation (a retry) returns the first draft.
     const twin = (detail.drafts as any[]).find((item) => item.authorSessionId === sessionId && item.channel === input.channel && item.body === input.body && isOpenDraft(item));
@@ -849,9 +849,9 @@ export function registerSalesTools(tool: Register, ctx: ToolContext, look: Look)
       if (input.subject === undefined && input.body === undefined) throw new ToolError("Say what to change: a new subject or a new body.");
       let linkIssue = input.body ? linkProblem(input.body, input.channel) : undefined;
       if (linkIssue && input.body) {
-        // A reply may carry its lead's approved sample link (docs/sales-samples.md).
+        // A reply or an Instagram first message may carry its lead's approved sample link (docs/sales-samples.md).
         const current = await api<any>("GET", `/drafts/${enc(target.id)}`);
-        if (current.purpose === "reply") linkIssue = linkProblem(input.body, input.channel ?? current.channel, sampleLinks(current.lead));
+        if (carriesSampleLink(current.purpose, current.channel)) linkIssue = linkProblem(input.body, input.channel ?? current.channel, sampleLinks(current.lead));
       }
       if (linkIssue) throw new ToolError(linkIssue);
       const draft = await api<any>("PATCH", `/drafts/${enc(target.id)}`, { ...(input.subject !== undefined ? { subject: input.subject } : {}), ...(input.body !== undefined ? { body: input.body } : {}), sessionId: input.sessionId }, "edit drafts for this lead");

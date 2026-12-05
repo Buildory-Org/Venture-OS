@@ -3,9 +3,17 @@
 import { isSampleLink } from "@venture-studio/contracts";
 
 /**
+ * The messages that may carry the lead's approved sample link (docs/sales-samples.md section 4): a reply, and an Instagram first message
+ * (the owner, 5 Dec 2026: Instagram has no link restriction, so the DM carries the reel). Never an email first message or a follow-up.
+ */
+export function carriesSampleLink(purpose: unknown, channel: unknown): boolean {
+  return purpose === "reply" || (purpose === "first_touch" && channel === "instagram");
+}
+
+/**
  * The links a message may carry besides the wa.me line: the lead's approved sample (docs/sales-samples.md), passed by the caller only for
- * a reply. A found link counts only when it is exactly that Drive file's share link (isSampleLink): never a Google redirect, a form, a
- * folder, or another file whose id starts the same way.
+ * the messages carriesSampleLink names. A found link counts only when it is exactly that Drive file's share link (isSampleLink): never a
+ * Google redirect, a form, a folder, or another file whose id starts the same way.
  */
 function allowedLink(link: string, allowed: readonly string[]): boolean {
   // A full stop or comma that ends the sentence is not part of the link.
